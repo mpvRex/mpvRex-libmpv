@@ -6,9 +6,73 @@ on:
       - '**'
   pull_request:
 
-
 jobs:
+  # Builds (or restores) the native prefix once per dependency version and publishes it,
+  # instead of rebuilding it for all four architectures inside every matrix job.
+  #
+  # The previous setup called `ci.sh install` in each matrix job, and its build_prefix()
+  # compiles the prefix for armv7l, arm64, x86 AND x86_64 -- so four jobs meant sixteen
+  # full dependency builds. Sharing via actions/cache there was also racy: parallel jobs
+  # all miss at once and only one of the four saves can win the key.
+  setup:
+    runs-on: ubuntu-latest
+    outputs:
+      cache-key: ${{ steps.key.outputs.value }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve prefix cache key
+        id: key
+        run: |
+          key=$(buildscripts/include/ci.sh export | sed -n 's/^CACHE_IDENTIFIER=//p')
+          echo "value=$key" >>"$GITHUB_OUTPUT"
+          echo "Prefix key: $key"
+
+      - name: Install system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install autoconf pkg-config pkgconf libtool ninja-build python3-pip gperf nasm
+          sudo pip3 install meson
+
+      - name: Cache native prefix + dependency sources
+        id: prefix-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            buildscripts/prefix/
+            buildscripts/deps/
+          key: ${{ steps.key.outputs.value }}
+          enableCrossOsArchive: true
+
+      # On a hit, download.sh only prunes; it must not overwrite the cached deps/ trees.
+      - name: Fetch SDK + dependency sources
+        if: steps.prefix-cache.outputs.cache-hit != 'true'
+        run: |
+          cd buildscripts
+          mkdir -p prefix
+          IN_CI=1 ./download.sh > /dev/null
+
+      - name: Build prefix for all architectures (cache miss)
+        if: steps.prefix-cache.outputs.cache-hit != 'true'
+        run: |
+          set -x
+          cd buildscripts
+          ./include/download-sdk.sh
+          ./ci.sh build
+
+      # actions/cache refuses to save if a listed path is missing, and the post-job save
+      # cannot be guarded by an `if:`, so make sure both directories exist on every path.
+      - name: Ensure cache paths exist
+        if: always()
+        run: mkdir -p buildscripts/prefix buildscripts/deps
+
+      - name: Report cache result
+        run: |
+          echo "prefix cache hit: ${{ steps.prefix-cache.outputs.cache-hit }}" >>"$GITHUB_STEP_SUMMARY"
+          du -sh buildscripts/prefix buildscripts/deps 2>/dev/null >>"$GITHUB_STEP_SUMMARY" || true
+
   linux:
+    needs: setup
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -25,15 +89,14 @@ jobs:
           distribution: temurin
           cache: gradle
 
-      - name: Export env vars
-        run: buildscripts/include/ci.sh export >>$GITHUB_ENV
-
-      - uses: actions/cache@v4
-        id: prefix-cache
+      - name: Restore native prefix + dependency sources
+        uses: actions/cache/restore@v4
         with:
-          path: gh-cache/
-          key: "prefix-${{ env.CACHE_IDENTIFIER }}"
-          restore-keys: "prefix-"
+          path: |
+            buildscripts/prefix/
+            buildscripts/deps/
+          key: ${{ needs.setup.outputs.cache-key }}
+          fail-on-cache-miss: true
           enableCrossOsArchive: true
 
       - name: Install deps
@@ -42,29 +105,24 @@ jobs:
           sudo apt-get install autoconf pkg-config pkgconf libtool ninja-build python3-pip gperf nasm
           sudo pip3 install meson
 
-      # The cache holds the per-arch prefixes built for $CACHE_IDENTIFIER. Sources (deps/,
-      # sdk/) are not cached, so they are fetched separately. A cache hit must NOT call
-      # `ci.sh install`, because build_prefix() rebuilds all four architectures.
-      - name: Restore prefix from cache
-        if: steps.prefix-cache.outputs.cache-hit == 'true'
+      # The SDK and NDK are not part of the cached prefix, so they are fetched per job.
+      # `ci.sh install` cannot be used: it would fall through to build_prefix().
+      - name: Fetch SDK + NDK
         run: |
-          set -x
           cd buildscripts
-          mkdir -p gh-cache
-          ./download.sh > /dev/null
-          tar -xzf gh-cache/data.tgz -C prefix
-        env:
-          IN_CI: 1
+          # Keep the prefix intact; only the toolchain is per-job.
+          ./include/download-sdk.sh
 
-      - name: Build prefix (cache miss)
-        if: steps.prefix-cache.outputs.cache-hit != 'true'
+      - name: Verify restored prefix
         run: |
-          set -x
-          mkdir -p "$CACHE_FOLDER"
-          buildscripts/include/ci.sh install
-        env:
-          CACHE_MODE: "folder"
-          CACHE_FOLDER: "${{ github.workspace }}/gh-cache"
+          cd buildscripts
+          # The setup job builds dependencies only (--only-deps mpv); libmpv itself is
+          # built per matrix job, so assert on a dependency that every arch installs.
+          for arch in armv7l arm64 x86 x86_64; do
+            test -f "prefix/$arch/lib/pkgconfig/libavcodec.pc" || {
+              echo "::error::missing prefix for $arch"; exit 1; }
+          done
+          echo "all four prefixes present"
 
       - name: Build the release artifacts
         run: |
