@@ -35,6 +35,14 @@ if [ -f "$DIR/patches/mpv-shaders.patch" ]; then
 	patch -p1 -N --dry-run < "$DIR/patches/mpv-shaders.patch" >/dev/null 2>&1 && patch -p1 < "$DIR/patches/mpv-shaders.patch" || true
 fi
 
+printf 'DEBUG pkg-config --cflags: ' >&2
+pkg-config --cflags vulkan >&2 || true
+pkg-config --modversion vulkan >&2 || true
+printf 'DEBUG DIR=%s\n' "$DIR" >&2
+printf 'DEBUG .pc contents:\n' >&2
+cat "$prefix_dir/lib/pkgconfig/vulkan.pc" >&2
+ls -la "$DIR/deps/vulkan-headers/include/vulkan/vulkan_core.h" >&2 || echo "MISSING HEADERS" >&2
+
 meson setup $build --cross-file "$prefix_dir"/crossfile.txt \
 	--default-library shared \
 	-Diconv=disabled -Dlua=enabled -Dvulkan=enabled \
