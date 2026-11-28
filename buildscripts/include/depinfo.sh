@@ -39,5 +39,13 @@ dep_mpv_android=(mpv)
 # pinned ffmpeg revision
 v_ci_ffmpeg=n8.1.2
 
+# Vulkan headers used to compile mpv.
+#
+# The NDK's own headers are far older (r29: VK_HEADER_VERSION 275), while
+# mpv >= v0.42.0 uses extensions from up to 1.4.309 without guarding them.
+# The version is accepted by meson as-is, which also gives libplacebo (which
+# requires VK_VERSION_1_4) a set of headers it agrees to build with.
+v_vulkan=1.4.309
+
 # filename used to uniquely identify a build prefix
 ci_tarball="prefix-ndk-${v_ndk}-lua-${v_lua}-unibreak-${v_unibreak}-harfbuzz-${v_harfbuzz}-fribidi-${v_fribidi}-freetype-${v_freetype}-mbedtls-${v_mbedtls}-ffmpeg-${v_ci_ffmpeg}.tgz"

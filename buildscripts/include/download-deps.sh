@@ -71,4 +71,11 @@ HEREDOC
 # mpv
 [ ! -d mpv ] && git clone https://github.com/mpv-player/mpv
 
+# vulkan headers (see v_vulkan in depinfo.sh; they are only used for compiling)
+if [ ! -d vulkan-headers ]; then
+	mkdir vulkan-headers
+	$WGET "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v$v_vulkan.tar.gz" -O - | \
+		tar -xz -C vulkan-headers --strip-components=1
+fi
+
 cd ..

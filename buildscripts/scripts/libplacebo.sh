@@ -1,6 +1,7 @@
 #!/bin/bash -e
 
 . ../../include/path.sh
+. ../../include/depinfo.sh
 
 build=_build$ndk_suffix
 
@@ -14,14 +15,15 @@ else
 fi
 
 # Android provides Vulkan, but no pkgconfig file
-# See the matching note in scripts/mpv.sh: mpv >= 1.4 asks for vulkan >= 1.4.309.
+# See the matching note in scripts/mpv.sh: mpv >= 1.4 asks for vulkan >= 1.4.309,
+# and libplacebo only builds Vulkan support with VK_VERSION_1_4 headers.
 mkdir -p "$prefix_dir"/lib/pkgconfig
 cat >"$prefix_dir"/lib/pkgconfig/vulkan.pc <<"END"
 Name: Vulkan
 Description:
-Version: 1.4.309
+Version: $v_vulkan
 Libs: -lvulkan
-Cflags:
+Cflags: -I$DIR/deps/vulkan-headers/include
 END
 
 unset CC CXX

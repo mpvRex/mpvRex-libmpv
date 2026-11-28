@@ -1,6 +1,7 @@
 #!/bin/bash -e
 
 . ../../include/path.sh
+. ../../include/depinfo.sh
 
 build=_build$ndk_suffix
 
@@ -15,17 +16,17 @@ fi
 
 # Android provides Vulkan, but no pkgconfig file
 # you can double-check the version in vulkan_core.h (-> VK_HEADER_VERSION)
-# mpv >= 1.4 (meson.build) requires vulkan >= 1.4.309, but only for 1.3-level
-# API/header symbols. mpv guards every newer-than-1.3 extension with #ifdef,
-# so the stub below reports 1.4.309 to clear meson's version gate while the
-# NDK r29 headers (VK_HEADER_VERSION 275, VK_VERSION_1_3) stay the real limit.
+#
+# The headers used are the ones fetched as deps/vulkan-headers (v_vulkan in
+# include/depinfo.sh), not the NDK's: mpv >= v0.42.0 wants >= 1.4.309 here and
+# refers to extensions the NDK does not know about yet.
 mkdir -p "$prefix_dir"/lib/pkgconfig
 cat >"$prefix_dir"/lib/pkgconfig/vulkan.pc <<"END"
 Name: Vulkan
 Description:
-Version: 1.4.309
+Version: $v_vulkan
 Libs: -lvulkan
-Cflags:
+Cflags: -I$DIR/deps/vulkan-headers/include
 END
 
 unset CC CXX # meson wants these unset
