@@ -35,8 +35,10 @@ mkdir -p $build
 
 cp -r "$DIR/deps/vulkan-headers/include" $build/
 
+# install the whole include/ tree, not just vulkan/: vulkan_core.h also pulls
+# in vk_video/vulkan_video_codec_*.h for the video decode definitions.
 DESTDIR="$prefix_dir" mkdir -p "$prefix_dir/usr/local/include"
-cp -r $build/include/vulkan "$prefix_dir/usr/local/include/"
+cp -r $build/include/. "$prefix_dir/usr/local/include/"
 
 # The vulkan.pc stub is written by scripts/libplacebo.sh, which runs after this
 # one (vulkan-headers is its dependency), so there is nothing to stamp here.
