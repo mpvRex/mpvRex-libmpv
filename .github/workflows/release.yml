@@ -25,13 +25,19 @@ jobs:
         with:
           java-version: '17'
           distribution: temurin
+          cache: gradle
 
+      - name: Export env vars
+        run: buildscripts/include/ci.sh export >>$GITHUB_ENV
+
+      # Invalidate the prefix only when the dependency versions change (depinfo.sh).
+      # Build script edits are handled inside the prefix, so keys must not depend on them.
       - name: Cache pre-built native libraries (Prefix)
         uses: actions/cache@v4
         with:
           path: buildscripts/prefix/
-          key: "release-prefix-v1-${{ hashFiles('buildscripts/include/depinfo.sh', 'buildscripts/scripts/*.sh') }}"
-          restore-keys: "release-prefix-v1-"
+          key: "release-prefix-v2-${{ hashFiles('buildscripts/include/depinfo.sh') }}"
+          restore-keys: "release-prefix-v2-"
 
       - name: Install system dependencies
         run: |
@@ -42,6 +48,7 @@ jobs:
       - name: Download SDK and dependency sources
         run: |
           cd buildscripts
+          mkdir -p prefix
           IN_CI=1 ./download.sh > /dev/null
 
       - name: Set version tag

@@ -23,14 +23,16 @@ jobs:
         with:
           java-version: '17'
           distribution: temurin
+          cache: gradle
 
       - name: Export env vars
         run: buildscripts/include/ci.sh export >>$GITHUB_ENV
 
       - uses: actions/cache@v4
+        id: prefix-cache
         with:
           path: gh-cache/
-          key: "prefix-${{ hashFiles('buildscripts/**.sh') }}"
+          key: "prefix-${{ env.CACHE_IDENTIFIER }}"
           restore-keys: "prefix-"
           enableCrossOsArchive: true
 
@@ -40,9 +42,24 @@ jobs:
           sudo apt-get install autoconf pkg-config pkgconf libtool ninja-build python3-pip gperf nasm
           sudo pip3 install meson
 
-
-      - name: Download deps
+      # The cache holds the per-arch prefixes built for $CACHE_IDENTIFIER. Sources (deps/,
+      # sdk/) are not cached, so they are fetched separately. A cache hit must NOT call
+      # `ci.sh install`, because build_prefix() rebuilds all four architectures.
+      - name: Restore prefix from cache
+        if: steps.prefix-cache.outputs.cache-hit == 'true'
         run: |
+          set -x
+          cd buildscripts
+          mkdir -p gh-cache
+          ./download.sh > /dev/null
+          tar -xzf gh-cache/data.tgz -C prefix
+        env:
+          IN_CI: 1
+
+      - name: Build prefix (cache miss)
+        if: steps.prefix-cache.outputs.cache-hit != 'true'
+        run: |
+          set -x
           mkdir -p "$CACHE_FOLDER"
           buildscripts/include/ci.sh install
         env:
@@ -54,7 +71,6 @@ jobs:
           set -x
           unset ANDROID_SDK_ROOT
           cd buildscripts
-          ./download.sh > /dev/null
           ./buildall.sh --arch ${{ matrix.architecture }} mpv
           ./buildall.sh -n
 
