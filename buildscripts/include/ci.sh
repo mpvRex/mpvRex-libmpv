@@ -60,11 +60,17 @@ elif [ "$1" = "install" ]; then
 	msg "Fetching SDK + NDK"
 	IN_CI=1 ./include/download-sdk.sh
 
-	msg "Fetching mpv"
-	mkdir -p deps/mpv
+	msg "Fetching mpv + Vulkan headers"
+	mkdir -p deps/mpv deps/vulkan-headers
 	$WGET https://github.com/mpv-player/mpv/archive/master.tar.gz -O master.tgz
 	tar -xzf master.tgz -C deps/mpv --strip-components=1
 	rm master.tgz
+	# not part of the prefix, so a cached prefix does not satisfy this.
+	# keep in sync with the block in include/download-deps.sh
+	if [ ! -f deps/vulkan-headers/include/vulkan/vulkan_core.h ]; then
+		$WGET "https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v$v_vulkan.tar.gz" -O - | \
+			tar -xz -C deps/vulkan-headers --strip-components=1
+	fi
 
 	msg "Trying to fetch existing prefix"
 	mkdir -p prefix

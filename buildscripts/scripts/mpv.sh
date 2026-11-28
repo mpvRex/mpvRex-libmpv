@@ -17,16 +17,19 @@ fi
 # Android provides Vulkan, but no pkgconfig file
 # you can double-check the version in vulkan_core.h (-> VK_HEADER_VERSION)
 #
-# The headers used are the ones fetched as deps/vulkan-headers (v_vulkan in
-# include/depinfo.sh), not the NDK's: mpv >= v0.42.0 wants >= 1.4.309 here and
-# refers to extensions the NDK does not know about yet.
+# The headers used are the ones installed into the prefix by
+# scripts/vulkan-headers.sh, not the NDK's: mpv >= v0.42.0 wants >= 1.4.309
+# here and refers to extensions the NDK does not know about yet.
+# No Cflags on purpose. buildall.sh already puts $prefix_dir/usr/local/include
+# (plus $PKG_CONFIG_SYSROOT_DIR) on every compile line, whereas pkg-config
+# would prefix any -I here with PKG_CONFIG_SYSROOT_DIR and break it.
 mkdir -p "$prefix_dir"/lib/pkgconfig
 cat >"$prefix_dir"/lib/pkgconfig/vulkan.pc <<END
 Name: Vulkan
 Description:
 Version: $v_vulkan
 Libs: -lvulkan
-Cflags: -I$DIR/deps/vulkan-headers/include
+Cflags:
 END
 
 unset CC CXX # meson wants these unset

@@ -16,14 +16,15 @@ fi
 
 # Android provides Vulkan, but no pkgconfig file
 # See the matching note in scripts/mpv.sh: mpv >= 1.4 asks for vulkan >= 1.4.309,
-# and libplacebo only builds Vulkan support with VK_VERSION_1_4 headers.
+# and libplacebo only builds Vulkan support with VK_VERSION_1_4 headers, which
+# scripts/vulkan-headers.sh installs into the prefix (hence no Cflags here).
 mkdir -p "$prefix_dir"/lib/pkgconfig
 cat >"$prefix_dir"/lib/pkgconfig/vulkan.pc <<END
 Name: Vulkan
 Description:
 Version: $v_vulkan
 Libs: -lvulkan
-Cflags: -I$DIR/deps/vulkan-headers/include
+Cflags:
 END
 
 unset CC CXX

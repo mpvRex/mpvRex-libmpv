@@ -126,6 +126,10 @@ jobs:
           for arch in armv7l arm64 x86 x86_64; do
             test -f "prefix/$arch/lib/pkgconfig/libavcodec.pc" || {
               echo "::error::missing prefix for $arch"; exit 1; }
+            # mpv >= v0.42.0 needs Vulkan 1.4 headers, which the NDK does not
+            # provide; a stale prefix without them fails much later, in meson.
+            test -f "prefix/$arch/usr/local/include/vulkan/vulkan_core.h" || {
+              echo "::error::missing vulkan headers in prefix for $arch"; exit 1; }
           done
           echo "all four prefixes present"
 

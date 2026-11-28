@@ -29,7 +29,7 @@ dep_unibreak=()
 dep_libass=(freetype2 fribidi harfbuzz unibreak)
 dep_lua=()
 dep_shaderc=()
-dep_libplacebo=(shaderc)
+dep_libplacebo=(shaderc vulkan-headers)
 dep_mpv=(ffmpeg libass lua libplacebo)
 dep_mpv_android=(mpv)
 
@@ -48,4 +48,4 @@ v_ci_ffmpeg=n8.1.2
 v_vulkan=1.4.309
 
 # filename used to uniquely identify a build prefix
-ci_tarball="prefix-ndk-${v_ndk}-lua-${v_lua}-unibreak-${v_unibreak}-harfbuzz-${v_harfbuzz}-fribidi-${v_fribidi}-freetype-${v_freetype}-mbedtls-${v_mbedtls}-ffmpeg-${v_ci_ffmpeg}.tgz"
+ci_tarball="prefix-ndk-${v_ndk}-lua-${v_lua}-unibreak-${v_unibreak}-harfbuzz-${v_harfbuzz}-fribidi-${v_fribidi}-freetype-${v_freetype}-mbedtls-${v_mbedtls}-ffmpeg-${v_ci_ffmpeg}-vulkan-${v_vulkan}.tgz"
