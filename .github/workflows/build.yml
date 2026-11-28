@@ -52,13 +52,18 @@ jobs:
           mkdir -p prefix
           IN_CI=1 ./download.sh > /dev/null
 
+      # Mirrors build_prefix() in buildscripts/include/ci.sh, minus the gh-cache tarball
+      # (actions/cache stores the paths directly). Deliberately stops at dependencies:
+      # libmpv and libplayer.so are built per architecture in the matrix jobs.
       - name: Build prefix for all architectures (cache miss)
         if: steps.prefix-cache.outputs.cache-hit != 'true'
         run: |
           set -x
           cd buildscripts
           ./include/download-sdk.sh
-          ./ci.sh build
+          for arch in armv7l arm64 x86 x86_64; do
+            ./buildall.sh --arch "$arch" --only-deps mpv
+          done
 
       # actions/cache refuses to save if a listed path is missing, and the post-job save
       # cannot be guarded by an `if:`, so make sure both directories exist on every path.
