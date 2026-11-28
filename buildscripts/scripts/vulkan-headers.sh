@@ -38,5 +38,5 @@ cp -r "$DIR/deps/vulkan-headers/include" $build/
 DESTDIR="$prefix_dir" mkdir -p "$prefix_dir/usr/local/include"
 cp -r $build/include/vulkan "$prefix_dir/usr/local/include/"
 
-# keep the stub's version in sync with what was actually installed
-sed -i "s|^Version: .*|Version: $v_vulkan|" "$prefix_dir/lib/pkgconfig/vulkan.pc"
+# The vulkan.pc stub is written by scripts/libplacebo.sh, which runs after this
+# one (vulkan-headers is its dependency), so there is nothing to stamp here.
