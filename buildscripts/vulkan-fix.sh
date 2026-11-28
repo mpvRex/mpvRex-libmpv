@@ -2,7 +2,7 @@
 . "$(dirname "$0")/include/depinfo.sh"
 DIR="$( cd "$( dirname "$0" )" && pwd )"
 mkdir -p "$prefix_dir"/lib/pkgconfig
-cat >"$prefix_dir"/lib/pkgconfig/vulkan.pc <<"END"
+cat >"$prefix_dir"/lib/pkgconfig/vulkan.pc <<END
 Name: Vulkan
 Description:
 Version: $v_vulkan

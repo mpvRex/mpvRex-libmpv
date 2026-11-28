@@ -21,7 +21,7 @@ fi
 # include/depinfo.sh), not the NDK's: mpv >= v0.42.0 wants >= 1.4.309 here and
 # refers to extensions the NDK does not know about yet.
 mkdir -p "$prefix_dir"/lib/pkgconfig
-cat >"$prefix_dir"/lib/pkgconfig/vulkan.pc <<"END"
+cat >"$prefix_dir"/lib/pkgconfig/vulkan.pc <<END
 Name: Vulkan
 Description:
 Version: $v_vulkan

@@ -18,7 +18,7 @@ fi
 # See the matching note in scripts/mpv.sh: mpv >= 1.4 asks for vulkan >= 1.4.309,
 # and libplacebo only builds Vulkan support with VK_VERSION_1_4 headers.
 mkdir -p "$prefix_dir"/lib/pkgconfig
-cat >"$prefix_dir"/lib/pkgconfig/vulkan.pc <<"END"
+cat >"$prefix_dir"/lib/pkgconfig/vulkan.pc <<END
 Name: Vulkan
 Description:
 Version: $v_vulkan
