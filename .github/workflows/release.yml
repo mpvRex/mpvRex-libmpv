@@ -36,8 +36,10 @@ jobs:
         uses: actions/cache@v4
         with:
           path: buildscripts/prefix/
-          key: "release-prefix-v2-${{ hashFiles('buildscripts/include/depinfo.sh') }}"
-          restore-keys: "release-prefix-v2-"
+          # v3: the prefix now also carries the Vulkan 1.4.309 headers
+          # (buildscripts/scripts/vulkan-headers.sh), which a v2 prefix lacks.
+          key: "release-prefix-v3-${{ hashFiles('buildscripts/include/depinfo.sh') }}"
+          restore-keys: "release-prefix-v3-"
 
       - name: Install system dependencies
         run: |
