@@ -41,6 +41,13 @@ if [ ! -d harfbuzz ]; then
 		tar -xJ -C harfbuzz --strip-components=1
 fi
 
+# libxml2
+if [ ! -d libxml2 ]; then
+	mkdir libxml2
+	$WGET https://gitlab.gnome.org/GNOME/libxml2/-/archive/v${v_libxml2}/libxml2-v${v_libxml2}.tar.gz -O - | \
+		tar -xz -C libxml2 --strip-components=1
+fi
+
 # unibreak
 if [ ! -d unibreak ]; then
 	mkdir unibreak
