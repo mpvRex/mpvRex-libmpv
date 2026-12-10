@@ -26,11 +26,11 @@
         {
           "name": "mpvRex-libmpv-v0.1.0.aar",
           "url": "mpvRex-libmpv-v0.1.0.aar",
-          "size": 78566675,
-          "sha512": "71af7f859fc61373b4dfcf86c684732b508bc3d47254e45bde0a460a88eb02aa5254af5c2a0030bf6cfbd1a265ac8691ca12f92f4e55812276b7e209302b8950",
-          "sha256": "e654714f683cd82d52c67ead022db7faf914aac76900ce8103265f4250677632",
-          "sha1": "edb6e2752e1568c8f8c0d652bb0551dde36fdc3a",
-          "md5": "51b7d11f06c3d3a1ea0e2843652f7267"
+          "size": 79318049,
+          "sha512": "6e00a85bf9dab803656cf1807caeb8efe62a9aa67ce9c37da1cd89a52b4f1743346d34f9b8ac3bf8a42d2e2525f2dc925d66c7d8d2a926c0061bf267fffdc042",
+          "sha256": "42ed7d422403add93f1b85ad631892ee821f8d52ca2be565d78b73dcc4e39c9e",
+          "sha1": "f7abfc06c3f98e36e3b5d5725288e3b1c98f3826",
+          "md5": "94f5a04899ad71e7622066038280596b"
         }
       ]
     },
@@ -62,11 +62,11 @@
         {
           "name": "mpvRex-libmpv-v0.1.0.aar",
           "url": "mpvRex-libmpv-v0.1.0.aar",
-          "size": 78566675,
-          "sha512": "71af7f859fc61373b4dfcf86c684732b508bc3d47254e45bde0a460a88eb02aa5254af5c2a0030bf6cfbd1a265ac8691ca12f92f4e55812276b7e209302b8950",
-          "sha256": "e654714f683cd82d52c67ead022db7faf914aac76900ce8103265f4250677632",
-          "sha1": "edb6e2752e1568c8f8c0d652bb0551dde36fdc3a",
-          "md5": "51b7d11f06c3d3a1ea0e2843652f7267"
+          "size": 79318049,
+          "sha512": "6e00a85bf9dab803656cf1807caeb8efe62a9aa67ce9c37da1cd89a52b4f1743346d34f9b8ac3bf8a42d2e2525f2dc925d66c7d8d2a926c0061bf267fffdc042",
+          "sha256": "42ed7d422403add93f1b85ad631892ee821f8d52ca2be565d78b73dcc4e39c9e",
+          "sha1": "f7abfc06c3f98e36e3b5d5725288e3b1c98f3826",
+          "md5": "94f5a04899ad71e7622066038280596b"
         }
       ]
     }
