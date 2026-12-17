@@ -38,6 +38,12 @@ if [ -f "$DIR/patches/mpv-shaders.patch" ]; then
 	patch -p1 -N --dry-run < "$DIR/patches/mpv-shaders.patch" >/dev/null 2>&1 && patch -p1 < "$DIR/patches/mpv-shaders.patch" || true
 fi
 
+if [ -f "$DIR/patches/mpv-speed-sync.patch" ]; then
+	if ! patch -p1 -R --dry-run < "$DIR/patches/mpv-speed-sync.patch" >/dev/null 2>&1; then
+		patch -p1 < "$DIR/patches/mpv-speed-sync.patch"
+	fi
+fi
+
 printf 'DEBUG pkg-config --cflags: ' >&2
 pkg-config --cflags vulkan >&2 || true
 pkg-config --modversion vulkan >&2 || true
