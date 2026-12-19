@@ -26,7 +26,7 @@ afterEvaluate {
                 from components.release
                 groupId = 'com.github.sfsakhawat999'
                 artifactId = 'mpvRex-libmpv'
-                version = System.getenv("VERSION_TAG") ?: 'v0.0.3'
+                version = System.getenv("VERSION_TAG") ?: 'v0.1.2'
             }
         }
         repositories {
