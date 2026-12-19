@@ -3,11 +3,11 @@
   <groupId>com.github.sfsakhawat999</groupId>
   <artifactId>mpvRex-libmpv</artifactId>
   <versioning>
-    <latest>v0.1.1</latest>
-    <release>v0.1.1</release>
+    <latest>v0.1.2</latest>
+    <release>v0.1.2</release>
     <versions>
-      <version>v0.1.1</version>
+      <version>v0.1.2</version>
     </versions>
-    <lastUpdated>20261217102410</lastUpdated>
+    <lastUpdated>20261219210940</lastUpdated>
   </versioning>
 </metadata>

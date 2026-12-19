@@ -1,0 +1,74 @@
+{
+  "formatVersion": "1.1",
+  "component": {
+    "group": "com.github.sfsakhawat999",
+    "module": "mpvRex-libmpv",
+    "version": "v0.1.2",
+    "attributes": {
+      "org.gradle.status": "release"
+    }
+  },
+  "createdBy": {
+    "gradle": {
+      "version": "9.3.1"
+    }
+  },
+  "variants": [
+    {
+      "name": "releaseVariantReleaseApiPublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-api"
+      },
+      "files": [
+        {
+          "name": "mpvRex-libmpv-v0.1.2.aar",
+          "url": "mpvRex-libmpv-v0.1.2.aar",
+          "size": 79450426,
+          "sha512": "7c2493dfc1cfcfa56184b52e47e2248732e2770603b8fefc25f6b3277f4e4737a43ca54cedfc93e3a5f9cc187ec9c2540f68c0fd783ea2c086eda60b3a38628b",
+          "sha256": "4a2bb843e11137a8f03422a99326968eeb3767e17bfc5689c20640fe78a68f68",
+          "sha1": "89e9fb0651968d1f3b3c2b049ed04fe27a3a11dc",
+          "md5": "ea7f6cb8adda38662e268fe44523ab39"
+        }
+      ]
+    },
+    {
+      "name": "releaseVariantReleaseRuntimePublication",
+      "attributes": {
+        "org.gradle.category": "library",
+        "org.gradle.dependency.bundling": "external",
+        "org.gradle.libraryelements": "aar",
+        "org.gradle.usage": "java-runtime"
+      },
+      "dependencies": [
+        {
+          "group": "org.jetbrains.kotlin",
+          "module": "kotlin-stdlib",
+          "version": {
+            "requires": "2.2.21"
+          }
+        },
+        {
+          "group": "androidx.core",
+          "module": "core-ktx",
+          "version": {
+            "requires": "1.13.1"
+          }
+        }
+      ],
+      "files": [
+        {
+          "name": "mpvRex-libmpv-v0.1.2.aar",
+          "url": "mpvRex-libmpv-v0.1.2.aar",
+          "size": 79450426,
+          "sha512": "7c2493dfc1cfcfa56184b52e47e2248732e2770603b8fefc25f6b3277f4e4737a43ca54cedfc93e3a5f9cc187ec9c2540f68c0fd783ea2c086eda60b3a38628b",
+          "sha256": "4a2bb843e11137a8f03422a99326968eeb3767e17bfc5689c20640fe78a68f68",
+          "sha1": "89e9fb0651968d1f3b3c2b049ed04fe27a3a11dc",
+          "md5": "ea7f6cb8adda38662e268fe44523ab39"
+        }
+      ]
+    }
+  ]
+}
