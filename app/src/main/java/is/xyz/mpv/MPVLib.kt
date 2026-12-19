@@ -42,6 +42,16 @@ object MPVLib {
 
     external fun cutClipNative(inputPath: String, outputPath: String, startSec: Double, endSec: Double, mode: Int = 0): String?
 
+    external fun scanAudioEnvelope(
+        path: String,
+        audioStreamIndex: Int = -1,
+        startSec: Double = 0.0,
+        maxDurationSec: Double = 0.0,
+        binDurationMs: Int = 50,
+        scanId: Long = 0L,
+    ): ByteArray?
+    external fun cancelAudioEnvelopeScan(scanId: Long)
+
     external fun getPropertyInt(property: String): Int?
     external fun setPropertyInt(property: String, value: Int)
     external fun getPropertyDouble(property: String): Double?

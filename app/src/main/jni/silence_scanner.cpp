@@ -1,0 +1,568 @@
+#include <algorithm>
+#include <atomic>
+#include <cmath>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+#include <unistd.h>
+
+#include <jni.h>
+
+extern "C" {
+    #include <libavcodec/avcodec.h>
+    #include <libavformat/avformat.h>
+    #include <libavutil/channel_layout.h>
+    #include <libavutil/dict.h>
+    #include <libavutil/error.h>
+    #include <libavutil/frame.h>
+    #include <libavutil/samplefmt.h>
+}
+
+#include "jni_utils.h"
+#include "log.h"
+
+namespace {
+
+constexpr uint8_t FLAG_EOF = 0x01;
+constexpr uint8_t FLAG_CANCELLED = 0x02;
+constexpr size_t MAX_BINS_PER_CALL = 500000;
+constexpr size_t MAX_PRE_CANCELLED = 256;
+constexpr int CANCEL_CHECK_INTERVAL = 32;
+
+std::mutex g_cancel_mutex;
+std::unordered_map<int64_t, std::shared_ptr<std::atomic<bool>>> g_active_scans;
+std::unordered_set<int64_t> g_pre_cancelled;
+
+struct ScanCancelGuard {
+    int64_t scan_id;
+    std::shared_ptr<std::atomic<bool>> cancelled;
+
+    explicit ScanCancelGuard(int64_t id)
+        : scan_id(id), cancelled(std::make_shared<std::atomic<bool>>(false)) {
+        if (scan_id == 0) return;
+        std::lock_guard<std::mutex> lock(g_cancel_mutex);
+        auto pre_it = g_pre_cancelled.find(scan_id);
+        if (pre_it != g_pre_cancelled.end()) {
+            cancelled->store(true, std::memory_order_relaxed);
+            g_pre_cancelled.erase(pre_it);
+        }
+        g_active_scans[scan_id] = cancelled;
+    }
+
+    ~ScanCancelGuard() {
+        if (scan_id == 0) return;
+        std::lock_guard<std::mutex> lock(g_cancel_mutex);
+        auto it = g_active_scans.find(scan_id);
+        if (it != g_active_scans.end() && it->second == cancelled) {
+            g_active_scans.erase(it);
+        }
+    }
+
+    bool is_cancelled() const {
+        return cancelled->load(std::memory_order_relaxed);
+    }
+};
+
+int av_interrupt_callback(void *opaque) {
+    auto *flag = static_cast<std::atomic<bool> *>(opaque);
+    return (flag && flag->load(std::memory_order_relaxed)) ? 1 : 0;
+}
+
+float compute_frame_slice_peak(const AVFrame *frame, int channels, int s_begin, int s_end) {
+    if (!frame || channels <= 0 || s_begin >= s_end) return 0.0f;
+    uint8_t *const *planes = frame->extended_data ? frame->extended_data : frame->data;
+    float peak = 0.0f;
+
+    switch (frame->format) {
+        case AV_SAMPLE_FMT_FLTP: {
+            for (int ch = 0; ch < channels; ++ch) {
+                const auto *data = reinterpret_cast<const float *>(planes[ch]);
+                if (!data) continue;
+                for (int s = s_begin; s < s_end; ++s) {
+                    float v = std::fabs(data[s]);
+                    if (std::isfinite(v) && v > peak) peak = v;
+                }
+            }
+            break;
+        }
+        case AV_SAMPLE_FMT_FLT: {
+            const auto *data = reinterpret_cast<const float *>(planes[0]);
+            if (!data) break;
+            const int start_idx = s_begin * channels;
+            const int end_idx = s_end * channels;
+            for (int i = start_idx; i < end_idx; ++i) {
+                float v = std::fabs(data[i]);
+                if (std::isfinite(v) && v > peak) peak = v;
+            }
+            break;
+        }
+        case AV_SAMPLE_FMT_S16P: {
+            int32_t max_int = 0;
+            for (int ch = 0; ch < channels; ++ch) {
+                const auto *data = reinterpret_cast<const int16_t *>(planes[ch]);
+                if (!data) continue;
+                for (int s = s_begin; s < s_end; ++s) {
+                    int32_t v = std::abs(static_cast<int32_t>(data[s]));
+                    if (v > max_int) max_int = v;
+                }
+            }
+            peak = static_cast<float>(max_int) / 32768.0f;
+            break;
+        }
+        case AV_SAMPLE_FMT_S16: {
+            const auto *data = reinterpret_cast<const int16_t *>(planes[0]);
+            if (!data) break;
+            int32_t max_int = 0;
+            const int start_idx = s_begin * channels;
+            const int end_idx = s_end * channels;
+            for (int i = start_idx; i < end_idx; ++i) {
+                int32_t v = std::abs(static_cast<int32_t>(data[i]));
+                if (v > max_int) max_int = v;
+            }
+            peak = static_cast<float>(max_int) / 32768.0f;
+            break;
+        }
+        case AV_SAMPLE_FMT_S32P: {
+            int64_t max_int = 0;
+            for (int ch = 0; ch < channels; ++ch) {
+                const auto *data = reinterpret_cast<const int32_t *>(planes[ch]);
+                if (!data) continue;
+                for (int s = s_begin; s < s_end; ++s) {
+                    int64_t v = std::llabs(static_cast<int64_t>(data[s]));
+                    if (v > max_int) max_int = v;
+                }
+            }
+            peak = static_cast<float>(static_cast<double>(max_int) / 2147483648.0);
+            break;
+        }
+        case AV_SAMPLE_FMT_S32: {
+            const auto *data = reinterpret_cast<const int32_t *>(planes[0]);
+            if (!data) break;
+            int64_t max_int = 0;
+            const int start_idx = s_begin * channels;
+            const int end_idx = s_end * channels;
+            for (int i = start_idx; i < end_idx; ++i) {
+                int64_t v = std::llabs(static_cast<int64_t>(data[i]));
+                if (v > max_int) max_int = v;
+            }
+            peak = static_cast<float>(static_cast<double>(max_int) / 2147483648.0);
+            break;
+        }
+        case AV_SAMPLE_FMT_DBLP: {
+            double max_d = 0.0;
+            for (int ch = 0; ch < channels; ++ch) {
+                const auto *data = reinterpret_cast<const double *>(planes[ch]);
+                if (!data) continue;
+                for (int s = s_begin; s < s_end; ++s) {
+                    double v = std::fabs(data[s]);
+                    if (std::isfinite(v) && v > max_d) max_d = v;
+                }
+            }
+            peak = static_cast<float>(max_d);
+            break;
+        }
+        case AV_SAMPLE_FMT_DBL: {
+            const auto *data = reinterpret_cast<const double *>(planes[0]);
+            if (!data) break;
+            double max_d = 0.0;
+            const int start_idx = s_begin * channels;
+            const int end_idx = s_end * channels;
+            for (int i = start_idx; i < end_idx; ++i) {
+                double v = std::fabs(data[i]);
+                if (std::isfinite(v) && v > max_d) max_d = v;
+            }
+            peak = static_cast<float>(max_d);
+            break;
+        }
+        case AV_SAMPLE_FMT_U8P: {
+            int max_int = 0;
+            for (int ch = 0; ch < channels; ++ch) {
+                const uint8_t *data = planes[ch];
+                if (!data) continue;
+                for (int s = s_begin; s < s_end; ++s) {
+                    int v = std::abs(static_cast<int>(data[s]) - 128);
+                    if (v > max_int) max_int = v;
+                }
+            }
+            peak = static_cast<float>(max_int) / 128.0f;
+            break;
+        }
+        case AV_SAMPLE_FMT_U8: {
+            const uint8_t *data = planes[0];
+            if (!data) break;
+            int max_int = 0;
+            const int start_idx = s_begin * channels;
+            const int end_idx = s_end * channels;
+            for (int i = start_idx; i < end_idx; ++i) {
+                int v = std::abs(static_cast<int>(data[i]) - 128);
+                if (v > max_int) max_int = v;
+            }
+            peak = static_cast<float>(max_int) / 128.0f;
+            break;
+        }
+        default:
+            break;
+    }
+
+    return peak;
+}
+
+int8_t linear_peak_to_db_i8(float peak) {
+    if (!std::isfinite(peak) || peak <= 1e-6f) {
+        return static_cast<int8_t>(-127);
+    }
+    float db = 20.0f * std::log10(peak);
+    if (db <= -127.0f) return static_cast<int8_t>(-127);
+    if (db >= 0.0f) return static_cast<int8_t>(0);
+    int rounded = static_cast<int>(std::lround(db));
+    if (rounded < -127) rounded = -127;
+    if (rounded > 0) rounded = 0;
+    return static_cast<int8_t>(rounded);
+}
+
+jbyteArray make_cancelled_result(JNIEnv *env) {
+    jbyteArray arr = env->NewByteArray(1);
+    if (!arr) return nullptr;
+    jbyte flag = static_cast<jbyte>(FLAG_CANCELLED);
+    env->SetByteArrayRegion(arr, 0, 1, &flag);
+    return arr;
+}
+
+}  // namespace
+
+extern "C" {
+    jni_func(jbyteArray, scanAudioEnvelope, jstring jpath, jint audio_stream_index, jdouble start_sec, jdouble max_duration_sec, jint bin_duration_ms, jlong scan_id);
+    jni_func(void, cancelAudioEnvelopeScan, jlong scan_id);
+}
+
+jni_func(void, cancelAudioEnvelopeScan, jlong scan_id) {
+    (void)env;
+    (void)obj;
+    if (scan_id == 0) return;
+
+    std::lock_guard<std::mutex> lock(g_cancel_mutex);
+    auto it = g_active_scans.find(static_cast<int64_t>(scan_id));
+    if (it != g_active_scans.end()) {
+        it->second->store(true, std::memory_order_relaxed);
+    } else {
+        if (g_pre_cancelled.size() >= MAX_PRE_CANCELLED) {
+            g_pre_cancelled.clear();
+        }
+        g_pre_cancelled.insert(static_cast<int64_t>(scan_id));
+    }
+}
+
+jni_func(jbyteArray, scanAudioEnvelope, jstring jpath, jint audio_stream_index, jdouble start_sec, jdouble max_duration_sec, jint bin_duration_ms, jlong scan_id) {
+    (void)obj;
+    if (!jpath) return nullptr;
+
+    const char *cpath = env->GetStringUTFChars(jpath, nullptr);
+    if (!cpath) return nullptr;
+    std::string input_path(cpath);
+    env->ReleaseStringUTFChars(jpath, cpath);
+
+    if (input_path.empty()) return nullptr;
+
+    ScanCancelGuard cancel_guard(static_cast<int64_t>(scan_id));
+    if (cancel_guard.is_cancelled()) {
+        return make_cancelled_result(env);
+    }
+
+    if (start_sec < 0.0) start_sec = 0.0;
+    if (bin_duration_ms < 10) bin_duration_ms = 50;
+    if (bin_duration_ms > 1000) bin_duration_ms = 1000;
+
+    const double bin_sec = static_cast<double>(bin_duration_ms) / 1000.0;
+    const bool has_limit = max_duration_sec > 0.0;
+    const double end_sec = has_limit ? (start_sec + max_duration_sec) : 0.0;
+    const size_t expected_bins = has_limit
+        ? std::min(MAX_BINS_PER_CALL, static_cast<size_t>(std::ceil(max_duration_sec / bin_sec)))
+        : 0;
+
+    AVFormatContext *fmt_ctx = avformat_alloc_context();
+    if (!fmt_ctx) return nullptr;
+
+    fmt_ctx->interrupt_callback.callback = av_interrupt_callback;
+    fmt_ctx->interrupt_callback.opaque = cancel_guard.cancelled.get();
+
+    AVCodecContext *codec_ctx = nullptr;
+    AVPacket *pkt = nullptr;
+    AVFrame *frame = nullptr;
+    AVDictionary *open_opts = nullptr;
+    const char *open_url = input_path.c_str();
+
+    if (input_path.rfind("fd://", 0) == 0) {
+        const char *num_str = input_path.c_str() + 5;
+        char *end_ptr = nullptr;
+        long fd_num = std::strtol(num_str, &end_ptr, 10);
+        if (!end_ptr || *end_ptr != '\0' || fd_num < 0) {
+            ALOGW("silence_scanner: invalid fd URI: %s", input_path.c_str());
+            avformat_free_context(fmt_ctx);
+            return nullptr;
+        }
+        (void)lseek(static_cast<int>(fd_num), 0, SEEK_SET);
+        open_url = "fd:";
+        av_dict_set_int(&open_opts, "fd", fd_num, 0);
+    }
+
+    int ret = avformat_open_input(&fmt_ctx, open_url, nullptr, &open_opts);
+    av_dict_free(&open_opts);
+    if (ret < 0) {
+        if (cancel_guard.is_cancelled()) {
+            return make_cancelled_result(env);
+        }
+        char errbuf[AV_ERROR_MAX_STRING_SIZE] = {0};
+        av_strerror(ret, errbuf, sizeof(errbuf));
+        ALOGW("silence_scanner: avformat_open_input failed (%s): %s", open_url, errbuf);
+        return nullptr;
+    }
+
+    if (avformat_find_stream_info(fmt_ctx, nullptr) < 0) {
+        avformat_close_input(&fmt_ctx);
+        if (cancel_guard.is_cancelled()) {
+            return make_cancelled_result(env);
+        }
+        ALOGW("silence_scanner: avformat_find_stream_info failed");
+        return nullptr;
+    }
+
+    int selected_stream = -1;
+    if (audio_stream_index >= 0 &&
+        static_cast<unsigned int>(audio_stream_index) < fmt_ctx->nb_streams &&
+        fmt_ctx->streams[audio_stream_index]->codecpar &&
+        fmt_ctx->streams[audio_stream_index]->codecpar->codec_type == AVMEDIA_TYPE_AUDIO) {
+        selected_stream = audio_stream_index;
+    } else {
+        selected_stream = av_find_best_stream(fmt_ctx, AVMEDIA_TYPE_AUDIO, -1, -1, nullptr, 0);
+    }
+
+    if (selected_stream < 0) {
+        avformat_close_input(&fmt_ctx);
+        ALOGW("silence_scanner: no audio stream found");
+        return nullptr;
+    }
+
+    for (unsigned int i = 0; i < fmt_ctx->nb_streams; ++i) {
+        if (static_cast<int>(i) != selected_stream) {
+            fmt_ctx->streams[i]->discard = AVDISCARD_ALL;
+        }
+    }
+
+    AVStream *stream = fmt_ctx->streams[selected_stream];
+    const AVCodec *decoder = avcodec_find_decoder(stream->codecpar->codec_id);
+    if (!decoder) {
+        avformat_close_input(&fmt_ctx);
+        ALOGW("silence_scanner: decoder not found for codec_id=%d", stream->codecpar->codec_id);
+        return nullptr;
+    }
+
+    codec_ctx = avcodec_alloc_context3(decoder);
+    if (!codec_ctx) {
+        avformat_close_input(&fmt_ctx);
+        return nullptr;
+    }
+
+    if (avcodec_parameters_to_context(codec_ctx, stream->codecpar) < 0) {
+        avcodec_free_context(&codec_ctx);
+        avformat_close_input(&fmt_ctx);
+        return nullptr;
+    }
+    codec_ctx->thread_count = 1;
+
+    if (avcodec_open2(codec_ctx, decoder, nullptr) < 0) {
+        avcodec_free_context(&codec_ctx);
+        avformat_close_input(&fmt_ctx);
+        ALOGW("silence_scanner: avcodec_open2 failed");
+        return nullptr;
+    }
+
+    const double tb = av_q2d(stream->time_base);
+    if (start_sec > 0.0 && tb > 0.0) {
+        const double seek_target_sec = std::max(0.0, start_sec - 0.5);
+        const int64_t seek_ts = static_cast<int64_t>(seek_target_sec / tb);
+        if (av_seek_frame(fmt_ctx, selected_stream, seek_ts, AVSEEK_FLAG_BACKWARD) >= 0) {
+            avcodec_flush_buffers(codec_ctx);
+        }
+    }
+
+    pkt = av_packet_alloc();
+    frame = av_frame_alloc();
+    if (!pkt || !frame) {
+        av_frame_free(&frame);
+        av_packet_free(&pkt);
+        avcodec_free_context(&codec_ctx);
+        avformat_close_input(&fmt_ctx);
+        return nullptr;
+    }
+
+    std::vector<float> bin_peaks;
+    if (expected_bins > 0) {
+        bin_peaks.reserve(expected_bins);
+    }
+
+    bool reached_eof = false;
+    bool reached_limit = false;
+    bool has_last_frame_end = false;
+    double last_frame_end_sec = start_sec;
+
+    auto process_frame = [&](const AVFrame *f) {
+        if (!f || f->nb_samples <= 0) return;
+        const int sample_rate = f->sample_rate > 0 ? f->sample_rate : codec_ctx->sample_rate;
+        const int channels = f->ch_layout.nb_channels > 0
+            ? f->ch_layout.nb_channels
+            : codec_ctx->ch_layout.nb_channels;
+        if (sample_rate <= 0 || channels <= 0) return;
+
+        double frame_start_sec = 0.0;
+        if (f->best_effort_timestamp != AV_NOPTS_VALUE && tb > 0.0) {
+            frame_start_sec = static_cast<double>(f->best_effort_timestamp) * tb;
+        } else if (has_last_frame_end) {
+            frame_start_sec = last_frame_end_sec;
+        }
+
+        const double frame_dur_sec = static_cast<double>(f->nb_samples) / static_cast<double>(sample_rate);
+        const double frame_end_sec = frame_start_sec + frame_dur_sec;
+        last_frame_end_sec = frame_end_sec;
+        has_last_frame_end = true;
+
+        if (frame_end_sec <= start_sec) return;
+        if (has_limit && frame_start_sec >= end_sec) {
+            reached_limit = true;
+            return;
+        }
+
+        int s_begin = 0;
+        if (frame_start_sec < start_sec) {
+            s_begin = static_cast<int>(std::floor((start_sec - frame_start_sec) * sample_rate));
+            if (s_begin < 0) s_begin = 0;
+        }
+        int s_end = f->nb_samples;
+        if (has_limit && frame_end_sec > end_sec) {
+            int lim = static_cast<int>(std::ceil((end_sec - frame_start_sec) * sample_rate));
+            if (lim < s_end) s_end = std::max(0, lim);
+        }
+        if (s_begin >= s_end) return;
+
+        int s = s_begin;
+        while (s < s_end) {
+            const double sample_time = frame_start_sec + static_cast<double>(s) / static_cast<double>(sample_rate);
+            const double rel_time = sample_time - start_sec;
+            if (rel_time < 0.0) {
+                ++s;
+                continue;
+            }
+            const size_t bin_idx = static_cast<size_t>(std::floor(rel_time / bin_sec));
+            if (has_limit && bin_idx >= expected_bins) {
+                reached_limit = true;
+                break;
+            }
+            if (bin_idx >= MAX_BINS_PER_CALL) {
+                reached_limit = true;
+                break;
+            }
+
+            const double bin_end_time = start_sec + static_cast<double>(bin_idx + 1) * bin_sec;
+            int bin_s_end = static_cast<int>(std::ceil((bin_end_time - frame_start_sec) * sample_rate));
+            if (bin_s_end <= s) bin_s_end = s + 1;
+            if (bin_s_end > s_end) bin_s_end = s_end;
+
+            if (bin_idx >= bin_peaks.size()) {
+                bin_peaks.resize(bin_idx + 1, 0.0f);
+            }
+
+            const float peak = compute_frame_slice_peak(f, channels, s, bin_s_end);
+            if (peak > bin_peaks[bin_idx]) {
+                bin_peaks[bin_idx] = peak;
+            }
+            s = bin_s_end;
+        }
+
+        if (has_limit && frame_end_sec >= end_sec) {
+            reached_limit = true;
+        }
+    };
+
+    int packet_count = 0;
+    while (!reached_limit && !cancel_guard.is_cancelled()) {
+        int read_ret = av_read_frame(fmt_ctx, pkt);
+        if (read_ret < 0) {
+            if (read_ret == AVERROR_EOF) {
+                reached_eof = true;
+            }
+            break;
+        }
+
+        if (pkt->stream_index != selected_stream) {
+            av_packet_unref(pkt);
+            if ((++packet_count % CANCEL_CHECK_INTERVAL) == 0 && cancel_guard.is_cancelled()) {
+                break;
+            }
+            continue;
+        }
+
+        if (avcodec_send_packet(codec_ctx, pkt) >= 0) {
+            while (!reached_limit) {
+                int recv_ret = avcodec_receive_frame(codec_ctx, frame);
+                if (recv_ret == AVERROR(EAGAIN) || recv_ret == AVERROR_EOF) {
+                    break;
+                }
+                if (recv_ret < 0) {
+                    break;
+                }
+                process_frame(frame);
+                av_frame_unref(frame);
+            }
+        }
+        av_packet_unref(pkt);
+
+        if ((++packet_count % CANCEL_CHECK_INTERVAL) == 0 && cancel_guard.is_cancelled()) {
+            break;
+        }
+    }
+
+    if (reached_eof && !reached_limit && !cancel_guard.is_cancelled()) {
+        if (avcodec_send_packet(codec_ctx, nullptr) >= 0) {
+            while (!reached_limit) {
+                int recv_ret = avcodec_receive_frame(codec_ctx, frame);
+                if (recv_ret < 0) break;
+                process_frame(frame);
+                av_frame_unref(frame);
+            }
+        }
+    }
+
+    av_frame_free(&frame);
+    av_packet_free(&pkt);
+    avcodec_free_context(&codec_ctx);
+    avformat_close_input(&fmt_ctx);
+
+    if (cancel_guard.is_cancelled()) {
+        return make_cancelled_result(env);
+    }
+
+    if (reached_limit && !reached_eof && expected_bins > 0 && bin_peaks.size() < expected_bins) {
+        bin_peaks.resize(expected_bins, 0.0f);
+    }
+
+    const size_t total_size = 1 + bin_peaks.size();
+    std::vector<jbyte> out_buf(total_size);
+    uint8_t flags = 0;
+    if (reached_eof && !reached_limit) {
+        flags |= FLAG_EOF;
+    }
+    out_buf[0] = static_cast<jbyte>(flags);
+    for (size_t i = 0; i < bin_peaks.size(); ++i) {
+        out_buf[1 + i] = static_cast<jbyte>(linear_peak_to_db_i8(bin_peaks[i]));
+    }
+
+    jbyteArray result = env->NewByteArray(static_cast<jsize>(total_size));
+    if (!result) return nullptr;
+    env->SetByteArrayRegion(result, 0, static_cast<jsize>(total_size), out_buf.data());
+    return result;
+}
