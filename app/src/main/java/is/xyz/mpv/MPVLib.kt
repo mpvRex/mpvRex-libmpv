@@ -52,6 +52,13 @@ object MPVLib {
     ): ByteArray?
     external fun cancelAudioEnvelopeScan(scanId: Long)
 
+    external fun scanSubtitleCues(
+        path: String,
+        subtitleStreamIndex: Int = -1,
+        scanId: Long = 0L,
+    ): ByteArray?
+    external fun cancelSubtitleCueScan(scanId: Long)
+
     external fun getPropertyInt(property: String): Int?
     external fun setPropertyInt(property: String, value: Int)
     external fun getPropertyDouble(property: String): Double?

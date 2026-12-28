@@ -31,9 +31,53 @@ namespace {
 
 constexpr uint8_t FLAG_EOF = 0x01;
 constexpr uint8_t FLAG_CANCELLED = 0x02;
+constexpr uint8_t SUB_RECT_TEXT = 0;
+constexpr uint8_t SUB_RECT_ASS = 1;
 constexpr size_t MAX_BINS_PER_CALL = 500000;
+constexpr size_t MAX_SUB_CUES_PER_CALL = 100000;
+constexpr size_t MAX_SUB_TEXT_BYTES = 65536;
 constexpr size_t MAX_PRE_CANCELLED = 256;
 constexpr int CANCEL_CHECK_INTERVAL = 32;
+
+inline void append_be64(std::vector<uint8_t> &buf, int64_t v) {
+    uint64_t u = static_cast<uint64_t>(v);
+    for (int i = 7; i >= 0; --i) {
+        buf.push_back(static_cast<uint8_t>((u >> (i * 8)) & 0xFF));
+    }
+}
+
+inline void append_be32(std::vector<uint8_t> &buf, uint32_t u) {
+    for (int i = 3; i >= 0; --i) {
+        buf.push_back(static_cast<uint8_t>((u >> (i * 8)) & 0xFF));
+    }
+}
+
+bool is_bitmap_subtitle_codec(AVCodecID codec_id) {
+    switch (codec_id) {
+        case AV_CODEC_ID_DVD_SUBTITLE:
+        case AV_CODEC_ID_DVB_SUBTITLE:
+        case AV_CODEC_ID_XSUB:
+        case AV_CODEC_ID_HDMV_PGS_SUBTITLE:
+        case AV_CODEC_ID_DVB_TELETEXT:
+            return true;
+        default: {
+            const AVCodecDescriptor *desc = avcodec_descriptor_get(codec_id);
+            return desc && (desc->props & AV_CODEC_PROP_BITMAP_SUB) != 0;
+        }
+    }
+}
+
+bool is_native_ass_codec(AVCodecID codec_id) {
+    return codec_id == AV_CODEC_ID_ASS || codec_id == AV_CODEC_ID_SSA;
+}
+
+jbyteArray make_cancelled_sub_result(JNIEnv *env) {
+    jbyteArray arr = env->NewByteArray(2);
+    if (!arr) return nullptr;
+    jbyte header[2] = { static_cast<jbyte>(FLAG_CANCELLED), 0 };
+    env->SetByteArrayRegion(arr, 0, 2, header);
+    return arr;
+}
 
 std::mutex g_cancel_mutex;
 std::unordered_map<int64_t, std::shared_ptr<std::atomic<bool>>> g_active_scans;
@@ -239,6 +283,25 @@ jbyteArray make_cancelled_result(JNIEnv *env) {
 extern "C" {
     jni_func(jbyteArray, scanAudioEnvelope, jstring jpath, jint audio_stream_index, jdouble start_sec, jdouble max_duration_sec, jint bin_duration_ms, jlong scan_id);
     jni_func(void, cancelAudioEnvelopeScan, jlong scan_id);
+    jni_func(jbyteArray, scanSubtitleCues, jstring jpath, jint subtitle_stream_index, jlong scan_id);
+    jni_func(void, cancelSubtitleCueScan, jlong scan_id);
+}
+
+jni_func(void, cancelSubtitleCueScan, jlong scan_id) {
+    (void)env;
+    (void)obj;
+    if (scan_id == 0) return;
+
+    std::lock_guard<std::mutex> lock(g_cancel_mutex);
+    auto it = g_active_scans.find(static_cast<int64_t>(scan_id));
+    if (it != g_active_scans.end()) {
+        it->second->store(true, std::memory_order_relaxed);
+    } else {
+        if (g_pre_cancelled.size() >= MAX_PRE_CANCELLED) {
+            g_pre_cancelled.clear();
+        }
+        g_pre_cancelled.insert(static_cast<int64_t>(scan_id));
+    }
 }
 
 jni_func(void, cancelAudioEnvelopeScan, jlong scan_id) {
@@ -564,5 +627,255 @@ jni_func(jbyteArray, scanAudioEnvelope, jstring jpath, jint audio_stream_index, 
     jbyteArray result = env->NewByteArray(static_cast<jsize>(total_size));
     if (!result) return nullptr;
     env->SetByteArrayRegion(result, 0, static_cast<jsize>(total_size), out_buf.data());
+    return result;
+}
+
+jni_func(jbyteArray, scanSubtitleCues, jstring jpath, jint subtitle_stream_index, jlong scan_id) {
+    (void)obj;
+    if (!jpath) return nullptr;
+
+    const char *cpath = env->GetStringUTFChars(jpath, nullptr);
+    if (!cpath) return nullptr;
+    std::string input_path(cpath);
+    env->ReleaseStringUTFChars(jpath, cpath);
+
+    if (input_path.empty()) return nullptr;
+
+    ScanCancelGuard cancel_guard(static_cast<int64_t>(scan_id));
+    if (cancel_guard.is_cancelled()) {
+        return make_cancelled_sub_result(env);
+    }
+
+    AVFormatContext *fmt_ctx = avformat_alloc_context();
+    if (!fmt_ctx) return nullptr;
+
+    fmt_ctx->interrupt_callback.callback = av_interrupt_callback;
+    fmt_ctx->interrupt_callback.opaque = cancel_guard.cancelled.get();
+
+    AVDictionary *open_opts = nullptr;
+    const char *open_url = input_path.c_str();
+
+    if (input_path.rfind("fd://", 0) == 0) {
+        const char *num_str = input_path.c_str() + 5;
+        char *end_ptr = nullptr;
+        long fd_num = std::strtol(num_str, &end_ptr, 10);
+        if (!end_ptr || *end_ptr != '\0' || fd_num < 0) {
+            ALOGW("silence_scanner: invalid subtitle fd URI: %s", input_path.c_str());
+            avformat_free_context(fmt_ctx);
+            return nullptr;
+        }
+        (void)lseek(static_cast<int>(fd_num), 0, SEEK_SET);
+        open_url = "fd:";
+        av_dict_set_int(&open_opts, "fd", fd_num, 0);
+    }
+
+    int ret = avformat_open_input(&fmt_ctx, open_url, nullptr, &open_opts);
+    av_dict_free(&open_opts);
+    if (ret < 0) {
+        if (cancel_guard.is_cancelled()) {
+            return make_cancelled_sub_result(env);
+        }
+        char errbuf[AV_ERROR_MAX_STRING_SIZE] = {0};
+        av_strerror(ret, errbuf, sizeof(errbuf));
+        ALOGW("silence_scanner: subtitle avformat_open_input failed (%s): %s", open_url, errbuf);
+        return nullptr;
+    }
+
+    if (avformat_find_stream_info(fmt_ctx, nullptr) < 0) {
+        avformat_close_input(&fmt_ctx);
+        if (cancel_guard.is_cancelled()) {
+            return make_cancelled_sub_result(env);
+        }
+        ALOGW("silence_scanner: subtitle avformat_find_stream_info failed");
+        return nullptr;
+    }
+
+    int selected_stream = -1;
+    if (subtitle_stream_index >= 0 &&
+        static_cast<unsigned int>(subtitle_stream_index) < fmt_ctx->nb_streams &&
+        fmt_ctx->streams[subtitle_stream_index]->codecpar &&
+        fmt_ctx->streams[subtitle_stream_index]->codecpar->codec_type == AVMEDIA_TYPE_SUBTITLE) {
+        selected_stream = subtitle_stream_index;
+    } else {
+        selected_stream = av_find_best_stream(fmt_ctx, AVMEDIA_TYPE_SUBTITLE, -1, -1, nullptr, 0);
+    }
+
+    if (selected_stream < 0) {
+        avformat_close_input(&fmt_ctx);
+        ALOGW("silence_scanner: no subtitle stream found");
+        return nullptr;
+    }
+
+    AVStream *stream = fmt_ctx->streams[selected_stream];
+    const AVCodecID codec_id = stream->codecpar->codec_id;
+    if (is_bitmap_subtitle_codec(codec_id)) {
+        avformat_close_input(&fmt_ctx);
+        return nullptr;
+    }
+
+    for (unsigned int i = 0; i < fmt_ctx->nb_streams; ++i) {
+        if (static_cast<int>(i) != selected_stream) {
+            fmt_ctx->streams[i]->discard = AVDISCARD_ALL;
+        }
+    }
+
+    const AVCodec *decoder = avcodec_find_decoder(codec_id);
+    if (!decoder) {
+        avformat_close_input(&fmt_ctx);
+        ALOGW("silence_scanner: subtitle decoder not found for codec_id=%d", codec_id);
+        return nullptr;
+    }
+
+    AVCodecContext *codec_ctx = avcodec_alloc_context3(decoder);
+    if (!codec_ctx) {
+        avformat_close_input(&fmt_ctx);
+        return nullptr;
+    }
+
+    if (avcodec_parameters_to_context(codec_ctx, stream->codecpar) < 0) {
+        avcodec_free_context(&codec_ctx);
+        avformat_close_input(&fmt_ctx);
+        return nullptr;
+    }
+
+    if (avcodec_open2(codec_ctx, decoder, nullptr) < 0) {
+        avcodec_free_context(&codec_ctx);
+        avformat_close_input(&fmt_ctx);
+        ALOGW("silence_scanner: subtitle avcodec_open2 failed");
+        return nullptr;
+    }
+
+    AVPacket *pkt = av_packet_alloc();
+    if (!pkt) {
+        avcodec_free_context(&codec_ctx);
+        avformat_close_input(&fmt_ctx);
+        return nullptr;
+    }
+
+    const double tb = av_q2d(stream->time_base);
+    const bool native_ass = is_native_ass_codec(codec_id);
+
+    // Wire format: [flags:1][isNativeAss:1] followed by repeated records:
+    //   [startMs:8 BE][endMs:8 BE][rectType:1][textLen:4 BE][utf8Bytes:textLen]
+    std::vector<uint8_t> out_buf;
+    out_buf.reserve(4096);
+    out_buf.push_back(0);  // flags placeholder
+    out_buf.push_back(native_ass ? 1 : 0);
+
+    bool reached_eof = false;
+    size_t cue_count = 0;
+    int packet_count = 0;
+
+    while (cue_count < MAX_SUB_CUES_PER_CALL && !cancel_guard.is_cancelled()) {
+        int read_ret = av_read_frame(fmt_ctx, pkt);
+        if (read_ret < 0) {
+            if (read_ret == AVERROR_EOF) {
+                reached_eof = true;
+            }
+            break;
+        }
+
+        if (pkt->stream_index != selected_stream) {
+            av_packet_unref(pkt);
+            if ((++packet_count % CANCEL_CHECK_INTERVAL) == 0 && cancel_guard.is_cancelled()) {
+                break;
+            }
+            continue;
+        }
+
+        double pkt_start_sec = 0.0;
+        if (tb > 0.0) {
+            if (pkt->pts != AV_NOPTS_VALUE) {
+                pkt_start_sec = static_cast<double>(pkt->pts) * tb;
+            } else if (pkt->dts != AV_NOPTS_VALUE) {
+                pkt_start_sec = static_cast<double>(pkt->dts) * tb;
+            }
+        }
+        const double pkt_dur_sec = (pkt->duration > 0 && tb > 0.0)
+            ? static_cast<double>(pkt->duration) * tb
+            : 0.0;
+
+        AVSubtitle sub;
+        std::memset(&sub, 0, sizeof(sub));
+        int got_sub = 0;
+        int dec_ret = avcodec_decode_subtitle2(codec_ctx, &sub, &got_sub, pkt);
+        av_packet_unref(pkt);
+
+        if (dec_ret >= 0 && got_sub) {
+            double sub_pts_sec = (sub.pts != AV_NOPTS_VALUE)
+                ? (static_cast<double>(sub.pts) / static_cast<double>(AV_TIME_BASE))
+                : pkt_start_sec;
+            double start_sec = sub_pts_sec + (static_cast<double>(sub.start_display_time) / 1000.0);
+            double end_sec = 0.0;
+            if (sub.end_display_time != UINT32_MAX && sub.end_display_time > sub.start_display_time) {
+                end_sec = sub_pts_sec + (static_cast<double>(sub.end_display_time) / 1000.0);
+            } else if (pkt_dur_sec > 0.0) {
+                end_sec = start_sec + pkt_dur_sec;
+            }
+
+            if (end_sec > start_sec && std::isfinite(start_sec) && std::isfinite(end_sec)) {
+                const int64_t start_ms = std::max<int64_t>(0, static_cast<int64_t>(std::llround(start_sec * 1000.0)));
+                const int64_t end_ms = std::max<int64_t>(start_ms + 1, static_cast<int64_t>(std::llround(end_sec * 1000.0)));
+
+                for (unsigned int r = 0; r < sub.num_rects && cue_count < MAX_SUB_CUES_PER_CALL; ++r) {
+                    const AVSubtitleRect *rect = sub.rects[r];
+                    if (!rect) continue;
+                    const char *text = nullptr;
+                    uint8_t rect_type = SUB_RECT_TEXT;
+                    if (rect->type == SUBTITLE_ASS && rect->ass && rect->ass[0] != '\0') {
+                        text = rect->ass;
+                        rect_type = SUB_RECT_ASS;
+                    } else if (rect->type == SUBTITLE_TEXT && rect->text && rect->text[0] != '\0') {
+                        text = rect->text;
+                        rect_type = SUB_RECT_TEXT;
+                    }
+                    if (!text) continue;
+
+                    size_t text_len = std::strlen(text);
+                    if (text_len == 0) continue;
+                    if (text_len > MAX_SUB_TEXT_BYTES) {
+                        text_len = MAX_SUB_TEXT_BYTES;
+                    }
+
+                    append_be64(out_buf, start_ms);
+                    append_be64(out_buf, end_ms);
+                    out_buf.push_back(rect_type);
+                    append_be32(out_buf, static_cast<uint32_t>(text_len));
+                    out_buf.insert(
+                        out_buf.end(),
+                        reinterpret_cast<const uint8_t *>(text),
+                        reinterpret_cast<const uint8_t *>(text) + text_len
+                    );
+                    ++cue_count;
+                }
+            }
+            avsubtitle_free(&sub);
+        }
+
+        if ((++packet_count % CANCEL_CHECK_INTERVAL) == 0 && cancel_guard.is_cancelled()) {
+            break;
+        }
+    }
+
+    av_packet_free(&pkt);
+    avcodec_free_context(&codec_ctx);
+    avformat_close_input(&fmt_ctx);
+
+    if (cancel_guard.is_cancelled()) {
+        return make_cancelled_sub_result(env);
+    }
+
+    if (reached_eof) {
+        out_buf[0] |= FLAG_EOF;
+    }
+
+    jbyteArray result = env->NewByteArray(static_cast<jsize>(out_buf.size()));
+    if (!result) return nullptr;
+    env->SetByteArrayRegion(
+        result,
+        0,
+        static_cast<jsize>(out_buf.size()),
+        reinterpret_cast<const jbyte *>(out_buf.data())
+    );
     return result;
 }
