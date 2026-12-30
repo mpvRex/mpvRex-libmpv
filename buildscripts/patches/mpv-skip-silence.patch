@@ -1,0 +1,844 @@
+diff --git a/options/options.c b/options/options.c
+index 89eef562bc..ed22a0b7a5 100644
+--- a/options/options.c
++++ b/options/options.c
+@@ -699,6 +699,13 @@ static const m_option_t mp_opts[] = {
+ 
+     {"audio-pitch-correction", OPT_BOOL(pitch_correction)},
+ 
++    {"skip-silence", OPT_BOOL(skip_silence)},
++    {"skip-silence-speed", OPT_DOUBLE(skip_silence_speed), M_RANGE(1.0, 10.0)},
++    {"skip-silence-threshold", OPT_DOUBLE(skip_silence_threshold), M_RANGE(-80.0, 0.0)},
++    {"skip-silence-min-duration", OPT_INT(skip_silence_min_duration), M_RANGE(100, 10000)},
++    {"skip-silence-edge-buffer", OPT_INT(skip_silence_edge_buffer), M_RANGE(0, 3000)},
++    {"skip-silence-external-boost", OPT_DOUBLE(skip_silence_external_boost), M_RANGE(0.0, 10.0)},
++
+     // set a-v distance
+     {"audio-delay", OPT_DOUBLE(audio_delay)},
+ 
+@@ -1094,6 +1101,12 @@ static const struct MPOpts mp_default_opts = {
+     .playback_speed = 1.,
+     .playback_pitch = 1.,
+     .pitch_correction = true,
++    .skip_silence = false,
++    .skip_silence_speed = 2.5,
++    .skip_silence_threshold = -30.0,
++    .skip_silence_min_duration = 1500,
++    .skip_silence_edge_buffer = 300,
++    .skip_silence_external_boost = 0.0,
+     .audiofile_auto = -1,
+     .osd_bar_visible = true,
+     .screenshot_template = "mpv-shot%n",
+diff --git a/options/options.h b/options/options.h
+index 063fef833c..7ca96904d2 100644
+--- a/options/options.h
++++ b/options/options.h
+@@ -353,6 +353,12 @@ typedef struct MPOpts {
+     double playback_speed;
+     double playback_pitch;
+     bool pitch_correction;
++    bool skip_silence;
++    double skip_silence_speed;
++    double skip_silence_threshold;
++    int skip_silence_min_duration;
++    int skip_silence_edge_buffer;
++    double skip_silence_external_boost;
+     struct m_obj_settings *vf_settings;
+     struct m_obj_settings *af_settings;
+     struct filter_opts *filter_opts;
+diff --git a/player/audio.c b/player/audio.c
+index a583cfb402..e0711b9697 100644
+--- a/player/audio.c
++++ b/player/audio.c
+@@ -49,6 +49,19 @@ enum {
+ 
+ static void ao_process(struct mp_filter *f);
+ 
++double audio_effective_base_speed(struct MPContext *mpctx)
++{
++    double base = mpctx->opts->playback_speed;
++    double boost = 0.0;
++    if (mpctx->skip_silence_boost_speed > 0.0)
++        boost = mpctx->skip_silence_boost_speed;
++    if (mpctx->opts->skip_silence_external_boost > boost)
++        boost = mpctx->opts->skip_silence_external_boost;
++    if (boost > base)
++        return boost;
++    return base;
++}
++
+ static void update_speed_filters(struct MPContext *mpctx)
+ {
+     struct ao_chain *ao_c = mpctx->ao_chain;
+@@ -56,7 +69,7 @@ static void update_speed_filters(struct MPContext *mpctx)
+         return;
+ 
+     double pitch = mpctx->opts->playback_pitch;
+-    double speed = mpctx->opts->playback_speed;
++    double speed = audio_effective_base_speed(mpctx);
+     double resample = mpctx->speed_factor_a;
+     double drop = 1.0;
+ 
+@@ -638,11 +651,516 @@ static void apply_splice_crossfade(struct ao_chain *ao_c, struct mp_aframe *af)
+     }
+ }
+ 
++// ---- Native ao_chain on-demand Skip Silence lookahead filter ----
++
++static void silence_sched_reset(struct ao_chain *ao_c)
++{
++    ao_c->silence_sched_head = 0;
++    ao_c->silence_sched_count = 0;
++    ao_c->silence_target_boost = 0.0;
++}
++
++static void silence_sched_push(struct ao_chain *ao_c, double pts, double target_boost)
++{
++    if (ao_c->silence_sched_count > 0) {
++        int last_idx = (ao_c->silence_sched_head + ao_c->silence_sched_count - 1) % SILENCE_SCHED_MAX;
++        if (fabs(ao_c->silence_sched[last_idx].target_boost - target_boost) <= 1e-4)
++            return;
++    }
++    if (ao_c->silence_sched_count == SILENCE_SCHED_MAX) {
++        ao_c->silence_sched_head = (ao_c->silence_sched_head + 1) % SILENCE_SCHED_MAX;
++        ao_c->silence_sched_count--;
++    }
++    int idx = (ao_c->silence_sched_head + ao_c->silence_sched_count++) % SILENCE_SCHED_MAX;
++    ao_c->silence_sched[idx].pts = pts;
++    ao_c->silence_sched[idx].target_boost = target_boost;
++}
++
++static void silence_notify_active(struct MPContext *mpctx, bool active)
++{
++    if (mpctx->skip_silence_active != active) {
++        mpctx->skip_silence_active = active;
++        mp_notify_property(mpctx, "skip-silence-active");
++        if (!active) {
++            int64_t saved_ms = (int64_t)llround(mpctx->skip_silence_saved_sec * 1000.0);
++            if (saved_ms > mpctx->skip_silence_last_notified_saved_ms) {
++                mpctx->skip_silence_last_notified_saved_ms = saved_ms;
++                mp_notify_property(mpctx, "skip-silence-saved-ms");
++            }
++        }
++    }
++}
++
++// Smoothly ramp mpctx->skip_silence_boost_speed toward target_boost over ~40ms
++// without resetting ao_c->filter->f (preserves scaletempo2 WSOLA state).
++static void silence_apply_boost_step(struct MPContext *mpctx, double target_boost, double step_dur_sec)
++{
++    double base = mpctx->opts->playback_speed;
++    if (target_boost > 0.0 && target_boost <= base + 1e-4)
++        target_boost = 0.0;
++
++    double cur = mpctx->skip_silence_boost_speed > 0.0 ? mpctx->skip_silence_boost_speed : base;
++    double dst = target_boost > 0.0 ? target_boost : base;
++    double next = dst;
++
++    if (fabs(dst - cur) > 0.01 && step_dur_sec > 0.0) {
++        const double ramp_sec = 0.040;
++        double frac = MPCLAMP(step_dur_sec / ramp_sec, 0.25, 1.0);
++        next = cur + (dst - cur) * frac;
++        if (fabs(dst - next) <= 0.05)
++            next = dst;
++    }
++
++    double new_boost = (target_boost > 0.0 || next > base + 0.02) ? next : 0.0;
++    if (fabs(new_boost - mpctx->skip_silence_boost_speed) > 1e-4) {
++        mpctx->skip_silence_boost_speed = new_boost;
++        update_playback_speed(mpctx);
++    }
++
++    bool active = mpctx->skip_silence_boost_speed > base + 0.05;
++    silence_notify_active(mpctx, active);
++}
++
++#define SILENCE_HP_MAX_CH 16
++
++struct silence_frame_entry {
++    struct mp_aframe *af;
++    double pts;
++    double end_pts;
++    double dur;
++    bool is_silent;
++};
++
++struct silence_lookahead_priv {
++    struct ao_chain *ao_c;
++    struct silence_frame_entry *frames;
++    int num_frames;
++    size_t bytes;
++    bool saw_eof;
++
++    // 1st-order ~100 Hz high-pass filter state
++    int hp_rate;
++    int hp_channels;
++    double hp_alpha;
++    double hp_prev_x[SILENCE_HP_MAX_CH];
++    double hp_prev_y[SILENCE_HP_MAX_CH];
++
++    // Schmitt-trigger hysteresis + speech hangover detector state
++    bool in_silence;
++    bool saw_speech;
++    double hangover_accum;
++
++    // Confirmed silence run tracking
++    bool confirmed_silence_active;
++    double silence_start_pts;
++    bool last_cfg_enabled;
++    double last_cfg_threshold;
++};
++
++static void silence_hp_reset(struct silence_lookahead_priv *p)
++{
++    p->hp_rate = 0;
++    p->hp_channels = 0;
++    p->hp_alpha = 0.0;
++    memset(p->hp_prev_x, 0, sizeof(p->hp_prev_x));
++    memset(p->hp_prev_y, 0, sizeof(p->hp_prev_y));
++}
++
++static void silence_clear(struct silence_lookahead_priv *p)
++{
++    for (int i = 0; i < p->num_frames; i++)
++        talloc_free(p->frames[i].af);
++    p->num_frames = 0;
++    p->bytes = 0;
++    p->saw_eof = false;
++    p->in_silence = false;
++    p->saw_speech = false;
++    p->hangover_accum = 0.0;
++    p->confirmed_silence_active = false;
++    p->silence_start_pts = MP_NOPTS_VALUE;
++    silence_hp_reset(p);
++    if (p->ao_c) {
++        silence_sched_reset(p->ao_c);
++        struct MPContext *mpctx = p->ao_c->mpctx;
++        if (mpctx && mpctx->skip_silence_boost_speed > 0.0) {
++            mpctx->skip_silence_boost_speed = 0.0;
++            update_playback_speed(mpctx);
++        }
++        if (mpctx)
++            silence_notify_active(mpctx, false);
++    }
++}
++
++static double silence_read_sample(uint8_t **planes, int base_fmt, bool planar,
++                                  int chans, int ch, int s)
++{
++    const uint8_t *plane = planar ? planes[ch] : planes[0];
++    if (!plane)
++        return 0.0;
++    int idx = planar ? s : (s * chans + ch);
++    switch (base_fmt) {
++    case AF_FORMAT_FLOAT:
++        return ((const float *)plane)[idx];
++    case AF_FORMAT_DOUBLE:
++        return ((const double *)plane)[idx];
++    case AF_FORMAT_S16:
++        return ((const int16_t *)plane)[idx] / 32768.0;
++    case AF_FORMAT_S32:
++        return ((const int32_t *)plane)[idx] / 2147483648.0;
++    case AF_FORMAT_U8:
++        return ((int)plane[idx] - 128) / 128.0;
++    default:
++        return 0.0;
++    }
++}
++
++// Compute max 20ms sub-slice high-passed RMS dB across the frame.
++static double silence_frame_rms_db(struct silence_lookahead_priv *p, struct mp_aframe *af)
++{
++    int samples = mp_aframe_get_size(af);
++    int rate = mp_aframe_get_rate(af);
++    int chans = mp_aframe_get_channels(af);
++    int fmt = mp_aframe_get_format(af);
++    if (samples <= 0 || rate <= 0 || chans <= 0 || !af_fmt_is_pcm(fmt))
++        return 0.0;
++
++    uint8_t **planes = mp_aframe_get_data_ro(af);
++    if (!planes)
++        return 0.0;
++
++    int eff_chans = MPMIN(chans, SILENCE_HP_MAX_CH);
++    if (p->hp_rate != rate || p->hp_channels != eff_chans) {
++        p->hp_rate = rate;
++        p->hp_channels = eff_chans;
++        double rc = 1.0 / (6.28318530717958647692 * 100.0);
++        double dt = 1.0 / (double)rate;
++        p->hp_alpha = rc / (rc + dt);
++        memset(p->hp_prev_x, 0, sizeof(p->hp_prev_x));
++        memset(p->hp_prev_y, 0, sizeof(p->hp_prev_y));
++    }
++
++    int base_fmt = af_fmt_from_planar(fmt);
++    bool planar = af_fmt_is_planar(fmt);
++    int slice_samples = MPMAX(1, (int)lrint(rate * 0.020));
++    double max_rms = 0.0;
++
++    for (int s0 = 0; s0 < samples; s0 += slice_samples) {
++        int s1 = MPMIN(s0 + slice_samples, samples);
++        double sum_sq = 0.0;
++        for (int s = s0; s < s1; s++) {
++            double max_abs = 0.0;
++            for (int ch = 0; ch < eff_chans; ch++) {
++                double x = silence_read_sample(planes, base_fmt, planar, chans, ch, s);
++                if (!isfinite(x))
++                    x = 0.0;
++                double y = p->hp_alpha * (p->hp_prev_y[ch] + x - p->hp_prev_x[ch]);
++                p->hp_prev_x[ch] = x;
++                p->hp_prev_y[ch] = y;
++                double ay = fabs(y);
++                if (ay > max_abs)
++                    max_abs = ay;
++            }
++            sum_sq += max_abs * max_abs;
++        }
++        double rms = sqrt(sum_sq / (double)(s1 - s0));
++        if (rms > max_rms)
++            max_rms = rms;
++    }
++
++    if (!isfinite(max_rms) || max_rms <= 1e-6)
++        return -127.0;
++    double db = 20.0 * log10(max_rms);
++    return MPCLAMP(db, -127.0, 0.0);
++}
++
++static bool silence_classify_frame(struct silence_lookahead_priv *p,
++                                   double db, double dur, double threshold_db)
++{
++    const double enter_db = threshold_db - 3.0; // 3 dB Schmitt-trigger hysteresis
++    const double exit_db = threshold_db;
++    const double hangover_sec = 0.100;          // 100 ms speech hangover
++
++    if (!p->in_silence) {
++        if (db <= enter_db) {
++            if (p->saw_speech && p->hangover_accum < hangover_sec) {
++                p->hangover_accum += dur;
++                return false;
++            }
++            p->in_silence = true;
++            return true;
++        } else {
++            if (db > exit_db)
++                p->saw_speech = true;
++            p->hangover_accum = 0.0;
++            return false;
++        }
++    } else {
++        if (db > exit_db) {
++            p->in_silence = false;
++            p->saw_speech = true;
++            p->hangover_accum = 0.0;
++            return false;
++        }
++        return true;
++    }
++}
++
++static bool silence_enqueue_from_input(struct mp_filter *f)
++{
++    struct silence_lookahead_priv *p = f->priv;
++    struct ao_chain *ao_c = p->ao_c;
++    struct MPContext *mpctx = ao_c->mpctx;
++
++    struct mp_frame frame = mp_pin_out_read(f->ppins[0]);
++    if (!frame.type)
++        return false;
++
++    if (frame.type == MP_FRAME_EOF) {
++        p->saw_eof = true;
++        return true;
++    }
++
++    if (frame.type != MP_FRAME_AUDIO) {
++        mp_frame_unref(&frame);
++        return true;
++    }
++
++    struct mp_aframe *af = frame.data;
++    double pts = mp_aframe_get_pts(af);
++    double end_pts = mp_aframe_end_pts(af);
++    double dur = mp_aframe_duration(af);
++    if (dur < 0.0 || !isfinite(dur))
++        dur = 0.0;
++
++    bool is_silent = false;
++    if (af_fmt_is_pcm(mp_aframe_get_format(af)) && pts != MP_NOPTS_VALUE) {
++        double db = silence_frame_rms_db(p, af);
++        is_silent = silence_classify_frame(p, db, dur, mpctx->opts->skip_silence_threshold);
++    } else {
++        p->in_silence = false;
++        p->hangover_accum = 0.0;
++    }
++
++    struct silence_frame_entry entry = {
++        .af = af,
++        .pts = pts,
++        .end_pts = (end_pts != MP_NOPTS_VALUE) ? end_pts : (pts != MP_NOPTS_VALUE ? pts + dur : MP_NOPTS_VALUE),
++        .dur = dur,
++        .is_silent = is_silent,
++    };
++    MP_TARRAY_APPEND(p, p->frames, p->num_frames, entry);
++    p->bytes += mp_aframe_approx_byte_size(af);
++    return true;
++}
++
++static void silence_emit_head(struct mp_filter *f, double target_boost)
++{
++    struct silence_lookahead_priv *p = f->priv;
++    struct ao_chain *ao_c = p->ao_c;
++    struct MPContext *mpctx = ao_c->mpctx;
++
++    mp_assert(p->num_frames > 0);
++    struct silence_frame_entry e = p->frames[0];
++    size_t sz = mp_aframe_approx_byte_size(e.af);
++    p->bytes = p->bytes > sz ? p->bytes - sz : 0;
++    p->num_frames--;
++    if (p->num_frames > 0) {
++        memmove(p->frames, p->frames + 1, p->num_frames * sizeof(p->frames[0]));
++    }
++
++    // Account for high-latency filters (e.g. dynaudnorm) sitting between
++    // silence_lookahead and scaletempo2/ao_process.
++    double filter_delay = ao_c->filter ? MPMAX(0.0, mp_output_get_measured_total_delay(ao_c->filter)) : 0.0;
++    if (filter_delay > 0.05 && e.pts != MP_NOPTS_VALUE) {
++        silence_sched_push(ao_c, e.pts, target_boost);
++    } else {
++        silence_sched_reset(ao_c);
++        ao_c->silence_target_boost = target_boost;
++        silence_apply_boost_step(mpctx, target_boost, e.dur);
++    }
++
++    mp_pin_in_write(f->ppins[1], MAKE_FRAME(MP_FRAME_AUDIO, e.af));
++}
++
++static void silence_process(struct mp_filter *f)
++{
++    struct silence_lookahead_priv *p = f->priv;
++    struct ao_chain *ao_c = p->ao_c;
++    struct MPContext *mpctx = ao_c->mpctx;
++    struct MPOpts *opts = mpctx->opts;
++
++    if (!mp_pin_in_needs_data(f->ppins[1]))
++        return;
++
++    bool enabled = opts->skip_silence && mpctx->play_dir > 0 &&
++                   opts->skip_silence_external_boost <= 0.0;
++
++    if (p->last_cfg_enabled != enabled ||
++        fabs(p->last_cfg_threshold - opts->skip_silence_threshold) > 1e-6)
++    {
++        p->last_cfg_enabled = enabled;
++        p->last_cfg_threshold = opts->skip_silence_threshold;
++        p->confirmed_silence_active = false;
++        p->silence_start_pts = MP_NOPTS_VALUE;
++    }
++
++    // Disabled: drain any buffered frames at 1.0x, then zero-copy pass-through.
++    if (!enabled) {
++        if (p->num_frames > 0) {
++            silence_emit_head(f, 0.0);
++            return;
++        }
++        if (p->saw_eof) {
++            p->saw_eof = false;
++            mp_pin_in_write(f->ppins[1], MP_EOF_FRAME);
++            return;
++        }
++        if (!mp_pin_can_transfer_data(f->ppins[1], f->ppins[0]))
++            return;
++        mp_pin_in_write(f->ppins[1], mp_pin_out_read(f->ppins[0]));
++        return;
++    }
++
++    // Ensure at least one frame (or EOF) is in the FIFO.
++    if (p->num_frames == 0) {
++        if (p->saw_eof) {
++            silence_apply_boost_step(mpctx, 0.0, 0.05);
++            mp_pin_in_write(f->ppins[1], MP_EOF_FRAME);
++            return;
++        }
++        if (!silence_enqueue_from_input(f)) {
++            mp_pin_out_request_data(f->ppins[0]);
++            return;
++        }
++        if (p->num_frames == 0) {
++            mp_filter_internal_mark_progress(f);
++            return;
++        }
++    }
++
++    // Normal speech at head: pass straight through with 0ms added latency.
++    if (!p->frames[0].is_silent) {
++        p->confirmed_silence_active = false;
++        p->silence_start_pts = MP_NOPTS_VALUE;
++        silence_emit_head(f, 0.0);
++        return;
++    }
++
++    double min_dur = opts->skip_silence_min_duration / 1000.0;
++    double edge = opts->skip_silence_edge_buffer / 1000.0;
++    double need_dur = MPCLAMP(min_dur + 2.0 * edge, 0.05, 6.0);
++    const size_t max_bytes = 16 * 1024 * 1024;
++
++    // Inspect contiguous silent run starting at frames[0].
++    double run_dur = 0.0;
++    double run_end_pts = p->frames[0].end_pts;
++    bool run_closed = false;
++    for (int i = 0; i < p->num_frames; i++) {
++        if (!p->frames[i].is_silent) {
++            run_closed = true;
++            break;
++        }
++        run_dur += p->frames[i].dur;
++        if (p->frames[i].end_pts != MP_NOPTS_VALUE)
++            run_end_pts = p->frames[i].end_pts;
++    }
++    double ahead_silent_dur = MPMAX(0.0, run_dur - p->frames[0].dur);
++
++    bool need_more = false;
++    if (!run_closed && !p->saw_eof && p->bytes < max_bytes) {
++        if (!p->confirmed_silence_active && run_dur < need_dur) {
++            need_more = true;
++        } else if (p->confirmed_silence_active && ahead_silent_dur < edge + 0.04) {
++            need_more = true;
++        }
++    }
++
++    if (need_more) {
++        if (silence_enqueue_from_input(f)) {
++            mp_filter_internal_mark_progress(f);
++            return;
++        }
++        // Non-blocking network-underrun guard: never starve AudioTrack if
++        // decoder/network stalls while pulling ahead.
++        double ao_del = (mpctx->ao && mpctx->audio_status == STATUS_PLAYING)
++            ? ao_get_delay(mpctx->ao) : 1.0;
++        if (ao_del >= 0.12) {
++            mp_pin_out_request_data(f->ppins[0]);
++            return;
++        }
++        p->confirmed_silence_active = false;
++        p->silence_start_pts = MP_NOPTS_VALUE;
++        silence_emit_head(f, 0.0);
++        return;
++    }
++
++    if (!p->confirmed_silence_active) {
++        if (run_dur + 1e-6 >= need_dur) {
++            p->confirmed_silence_active = true;
++            p->silence_start_pts = p->frames[0].pts;
++        } else {
++            silence_emit_head(f, 0.0);
++            return;
++        }
++    }
++
++    double head_pts = p->frames[0].pts;
++    double head_end = p->frames[0].end_pts;
++    bool in_window = false;
++    if (p->silence_start_pts != MP_NOPTS_VALUE && head_pts != MP_NOPTS_VALUE) {
++        double skip_start = p->silence_start_pts + edge;
++        in_window = (head_pts >= skip_start - 1e-6);
++        if (in_window && (run_closed || p->saw_eof) && run_end_pts != MP_NOPTS_VALUE) {
++            double skip_end = run_end_pts - edge;
++            if (head_end > skip_end + 1e-6)
++                in_window = false;
++        }
++    }
++
++    silence_emit_head(f, in_window ? opts->skip_silence_speed : 0.0);
++}
++
++static void silence_reset(struct mp_filter *f)
++{
++    silence_clear(f->priv);
++}
++
++static void silence_destroy(struct mp_filter *f)
++{
++    struct silence_lookahead_priv *p = f->priv;
++    silence_clear(p);
++    TA_FREEP(&p->frames);
++}
++
++static const struct mp_filter_info silence_lookahead_filter = {
++    .name = "silence_lookahead",
++    .priv_size = sizeof(struct silence_lookahead_priv),
++    .process = silence_process,
++    .reset = silence_reset,
++    .destroy = silence_destroy,
++};
++
++void audio_skip_silence_option_changed(struct MPContext *mpctx)
++{
++    if (!mpctx->opts->skip_silence) {
++        if (mpctx->ao_chain)
++            silence_sched_reset(mpctx->ao_chain);
++        if (mpctx->skip_silence_boost_speed > 0.0) {
++            mpctx->skip_silence_boost_speed = 0.0;
++            audio_change_playback_speed(mpctx);
++        }
++        silence_notify_active(mpctx, false);
++    }
++    if (mpctx->ao_chain && mpctx->ao_chain->silence_filter)
++        mp_filter_wakeup(mpctx->ao_chain->silence_filter);
++}
++
+ // Call this if opts->playback_speed or mpctx->speed_factor_* change.
+ void update_playback_speed(struct MPContext *mpctx)
+ {
+-    mpctx->audio_speed = mpctx->opts->playback_speed * mpctx->speed_factor_a;
+-    mpctx->video_speed = mpctx->opts->playback_speed * mpctx->speed_factor_v;
++    double eff = audio_effective_base_speed(mpctx);
++    mpctx->audio_speed = eff * mpctx->speed_factor_a;
++    mpctx->video_speed = eff * mpctx->speed_factor_v;
+ 
+     update_speed_filters(mpctx);
+ }
+@@ -775,6 +1293,8 @@ static void ao_chain_reset_state(struct ao_chain *ao_c)
+ void reset_audio_state(struct MPContext *mpctx)
+ {
+     if (mpctx->ao_chain) {
++        if (mpctx->ao_chain->silence_filter)
++            mp_filter_reset(mpctx->ao_chain->silence_filter);
+         if (mpctx->ao_chain->rewind_filter)
+             mp_filter_reset(mpctx->ao_chain->rewind_filter);
+         ao_chain_reset_state(mpctx->ao_chain);
+@@ -828,6 +1348,7 @@ static void ao_chain_uninit(struct ao_chain *ao_c)
+         mp_pin_disconnect(ao_c->filter_src);
+ 
+     TA_FREEP(&ao_c->splice_fade);
++    talloc_free(ao_c->silence_filter);
+     talloc_free(ao_c->rewind_filter);
+     talloc_free(ao_c->filter->f);
+     talloc_free(ao_c->ao_filter);
+@@ -1134,7 +1655,22 @@ static bool ao_chain_init_decoder(struct MPContext *mpctx, struct ao_chain *ao_c
+         mp_filter_add_pin(ao_c->rewind_filter, MP_PIN_OUT, "out");
+         mp_pin_connect(ao_c->filter->f->pins[0], ao_c->rewind_filter->pins[1]);
+     }
+-    mp_pin_connect(ao_c->rewind_filter->pins[0], ao_c->dec_src);
++    if (!ao_c->silence_filter) {
++        ao_c->silence_filter =
++            mp_filter_create(mpctx->filter_root, &silence_lookahead_filter);
++        if (ao_c->silence_filter) {
++            struct silence_lookahead_priv *sp = ao_c->silence_filter->priv;
++            sp->ao_c = ao_c;
++            mp_filter_add_pin(ao_c->silence_filter, MP_PIN_IN, "in");
++            mp_filter_add_pin(ao_c->silence_filter, MP_PIN_OUT, "out");
++            mp_pin_connect(ao_c->rewind_filter->pins[0], ao_c->silence_filter->pins[1]);
++        }
++    }
++    if (ao_c->silence_filter) {
++        mp_pin_connect(ao_c->silence_filter->pins[0], ao_c->dec_src);
++    } else {
++        mp_pin_connect(ao_c->rewind_filter->pins[0], ao_c->dec_src);
++    }
+     return true;
+ }
+ 
+@@ -1159,6 +1695,8 @@ void reinit_audio_decoder(struct MPContext *mpctx)
+     if (!ao_chain_init_decoder(mpctx, ao_c))
+         return;
+     // The filter chain still holds the old decoder's EOF.
++    if (ao_c->silence_filter)
++        mp_filter_reset(ao_c->silence_filter);
+     if (ao_c->rewind_filter)
+         mp_filter_reset(ao_c->rewind_filter);
+     mp_filter_reset(ao_c->filter->f);
+@@ -1265,11 +1803,12 @@ double audio_speed_at_media(struct MPContext *mpctx, double media)
+ // that will be emerging from the speaker `wall_offset` seconds from now.
+ double audio_playing_base_speed_at(struct MPContext *mpctx, double wall_offset)
+ {
++    double eff = audio_effective_base_speed(mpctx);
+     if (!mpctx->ao || !mpctx->ao_chain)
+-        return mpctx->opts->playback_speed;
++        return eff;
+     return ao_speed_hist_base_speed_at_wall(mpctx->ao_chain,
+                                             ao_get_delay(mpctx->ao) - wall_offset,
+-                                            mpctx->opts->playback_speed);
++                                            eff);
+ }
+ 
+ // This garbage is needed for untimed AOs. These consume audio infinitely fast,
+@@ -1374,7 +1913,34 @@ static void ao_process(struct mp_filter *f)
+         if (mpctx->video_status != STATUS_EOF)
+             mpctx->delay += wall_dur * speed;
+         ao_c->last_out_pts = mp_aframe_end_pts(af);
+-        double base_speed = mpctx->opts->playback_speed;
++        // Apply any delayed Skip Silence transitions (for high-latency filters like dynaudnorm).
++        if (ao_c->silence_sched_count > 0 && ao_c->last_out_pts != MP_NOPTS_VALUE) {
++            while (ao_c->silence_sched_count > 0) {
++                struct silence_sched_entry *se = &ao_c->silence_sched[ao_c->silence_sched_head];
++                if (se->pts > ao_c->last_out_pts + 0.025)
++                    break;
++                ao_c->silence_target_boost = se->target_boost;
++                ao_c->silence_sched_head = (ao_c->silence_sched_head + 1) % SILENCE_SCHED_MAX;
++                ao_c->silence_sched_count--;
++            }
++            silence_apply_boost_step(mpctx, ao_c->silence_target_boost, wall_dur);
++        }
++        // Accumulate exact sample-level time saved when native Skip Silence is boosting.
++        if (mpctx->skip_silence_boost_speed > mpctx->opts->playback_speed + 0.01 &&
++            mpctx->opts->playback_speed > 0.0 && wall_dur > 0.0 &&
++            speed > mpctx->opts->playback_speed)
++        {
++            double ratio = (speed / mpctx->opts->playback_speed) - 1.0;
++            if (ratio > 0.0) {
++                mpctx->skip_silence_saved_sec += wall_dur * ratio;
++                int64_t saved_ms = (int64_t)llround(mpctx->skip_silence_saved_sec * 1000.0);
++                if (saved_ms - mpctx->skip_silence_last_notified_saved_ms >= 250) {
++                    mpctx->skip_silence_last_notified_saved_ms = saved_ms;
++                    mp_notify_property(mpctx, "skip-silence-saved-ms");
++                }
++            }
++        }
++        double base_speed = audio_effective_base_speed(mpctx);
+         if (mpctx->audio_speed > 0 &&
+             fabs(speed - mpctx->audio_speed) > 1e-4 * mpctx->audio_speed)
+         {
+diff --git a/player/command.c b/player/command.c
+index 29cbf0b83e..68c04b5127 100644
+--- a/player/command.c
++++ b/player/command.c
+@@ -512,6 +512,23 @@ static int mp_property_display_sync_active(void *ctx, struct m_property *prop,
+     return m_property_bool_ro(action, arg, mpctx->display_sync_active);
+ }
+ 
++static int mp_property_skip_silence_active(void *ctx, struct m_property *prop,
++                                           int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    return m_property_bool_ro(action, arg, mpctx->skip_silence_active);
++}
++
++static int mp_property_skip_silence_saved_ms(void *ctx, struct m_property *prop,
++                                             int action, void *arg)
++{
++    MPContext *mpctx = ctx;
++    int64_t ms = (int64_t)llround(mpctx->skip_silence_saved_sec * 1000.0);
++    if (ms < 0)
++        ms = 0;
++    return m_property_int64_ro(action, arg, ms);
++}
++
+ static int mp_property_pid(void *ctx, struct m_property *prop,
+                            int action, void *arg)
+ {
+@@ -4713,6 +4730,8 @@ static const struct m_property mp_properties_base[] = {
+     {"audio-speed-correction", mp_property_av_speed_correction, .priv = "a"},
+     {"video-speed-correction", mp_property_av_speed_correction, .priv = "v"},
+     {"display-sync-active", mp_property_display_sync_active},
++    {"skip-silence-active", mp_property_skip_silence_active},
++    {"skip-silence-saved-ms", mp_property_skip_silence_saved_ms},
+     {"filename", mp_property_filename},
+     {"env", mp_property_env},
+     {"stream-open-filename", mp_property_stream_open_filename},
+@@ -8606,11 +8625,21 @@ void mp_option_run_callback(struct MPContext *mpctx, struct mp_option_callback *
+     }
+ 
+     if (opt_ptr == &opts->playback_speed || opt_ptr == &opts->playback_pitch ||
+-        opt_ptr == &opts->pitch_correction) {
++        opt_ptr == &opts->pitch_correction ||
++        opt_ptr == &opts->skip_silence_external_boost) {
+         audio_change_playback_speed(mpctx);
+         mp_wakeup_core(mpctx);
+     }
+ 
++    if (opt_ptr == &opts->skip_silence ||
++        opt_ptr == &opts->skip_silence_speed ||
++        opt_ptr == &opts->skip_silence_threshold ||
++        opt_ptr == &opts->skip_silence_min_duration ||
++        opt_ptr == &opts->skip_silence_edge_buffer) {
++        audio_skip_silence_option_changed(mpctx);
++        mp_wakeup_core(mpctx);
++    }
++
+     if (opt_ptr == &opts->play_dir) {
+         if (mpctx->play_dir != opts->play_dir) {
+             // The option must be set before we seek if we're at EOF.
+diff --git a/player/core.h b/player/core.h
+index 030c701c77..622f609caf 100644
+--- a/player/core.h
++++ b/player/core.h
+@@ -186,6 +186,7 @@ struct vo_chain {
+ };
+ 
+ #define AO_SPEED_HIST_MAX 256
++#define SILENCE_SCHED_MAX 64
+ 
+ struct ao_speed_seg {
+     double wall;
+@@ -193,6 +194,11 @@ struct ao_speed_seg {
+     double base_speed;
+ };
+ 
++struct silence_sched_entry {
++    double pts;
++    double target_boost;
++};
++
+ // Like vo_chain, for audio.
+ struct ao_chain {
+     struct mp_log *log;
+@@ -202,6 +208,13 @@ struct ao_chain {
+ 
+     struct mp_output_chain *filter;
+     struct mp_filter *rewind_filter;
++    struct mp_filter *silence_filter;
++
++    // Delayed speed-transition schedule (for high-latency filters like dynaudnorm).
++    struct silence_sched_entry silence_sched[SILENCE_SCHED_MAX];
++    int silence_sched_head;
++    int silence_sched_count;
++    double silence_target_boost;
+ 
+     struct ao *ao;
+     struct mp_async_queue *ao_queue;
+@@ -382,6 +395,11 @@ typedef struct MPContext {
+     // Redundant values set from opts->playback_speed and speed_factor_*.
+     // update_playback_speed() updates them from the other fields.
+     double audio_speed, video_speed;
++    // Internal Skip Silence boost state (never mutates opts->playback_speed).
++    double skip_silence_boost_speed;
++    bool skip_silence_active;
++    double skip_silence_saved_sec;
++    int64_t skip_silence_last_notified_saved_ms;
+     bool display_sync_active;
+     double audio_drift_compensation;
+     double avd_filtered;
+@@ -554,8 +572,10 @@ double audio_playing_base_speed_at(struct MPContext *mpctx, double wall_offset);
+ void fill_audio_out_buffers(struct MPContext *mpctx);
+ double written_audio_pts(struct MPContext *mpctx);
+ void clear_audio_output_buffers(struct MPContext *mpctx);
++double audio_effective_base_speed(struct MPContext *mpctx);
+ void update_playback_speed(struct MPContext *mpctx);
+ void audio_change_playback_speed(struct MPContext *mpctx);
++void audio_skip_silence_option_changed(struct MPContext *mpctx);
+ void uninit_audio_out(struct MPContext *mpctx);
+ void uninit_audio_chain(struct MPContext *mpctx);
+ void reinit_audio_chain_src(struct MPContext *mpctx, struct track *track);
+diff --git a/player/video.c b/player/video.c
+index ea64695f24..6431adac7a 100644
+--- a/player/video.c
++++ b/player/video.c
+@@ -835,7 +835,7 @@ static void adjust_audio_drift_compensation(struct MPContext *mpctx, double dura
+     const double SLEW_RAMP_FRAMES = 10.0;
+ 
+     double max_correct = opts->sync_max_audio_change / 100;
+-    double other = opts->playback_speed * mpctx->speed_factor_v;
++    double other = audio_effective_base_speed(mpctx) * mpctx->speed_factor_v;
+     double comp = 1.0 + mpctx->audio_drift_compensation;
+ 
+     double alpha = duration / (AVD_FILTER_TIME + duration);
+@@ -884,7 +884,7 @@ static void handle_display_sync_frame(struct MPContext *mpctx,
+     // A/V difference at the time this frame will actually be displayed.
+     double time_left = sync_start ? MPMAX(mpctx->time_frame, 0) : vo_get_delay(vo);
+ 
+-    double eff_speed = opts->playback_speed;
++    double eff_speed = audio_effective_base_speed(mpctx);
+     if (mpctx->ao_chain && mpctx->audio_status == STATUS_PLAYING &&
+         mpctx->ao && !ao_untimed(mpctx->ao))
+     {

@@ -39,8 +39,15 @@ if [ -f "$DIR/patches/mpv-shaders.patch" ]; then
 fi
 
 if [ -f "$DIR/patches/mpv-speed-sync.patch" ]; then
-	if ! patch -p1 -R --dry-run < "$DIR/patches/mpv-speed-sync.patch" >/dev/null 2>&1; then
-		patch -p1 < "$DIR/patches/mpv-speed-sync.patch"
+	if ! patch -p1 -R --dry-run < "$DIR/patches/mpv-speed-sync.patch" >/dev/null 2>&1 && \
+	   ! ([ -f "$DIR/patches/mpv-skip-silence.patch" ] && patch -p1 -R --dry-run < "$DIR/patches/mpv-skip-silence.patch" >/dev/null 2>&1); then
+		patch -p1 -N < "$DIR/patches/mpv-speed-sync.patch"
+	fi
+fi
+
+if [ -f "$DIR/patches/mpv-skip-silence.patch" ]; then
+	if ! patch -p1 -R --dry-run < "$DIR/patches/mpv-skip-silence.patch" >/dev/null 2>&1; then
+		patch -p1 -N < "$DIR/patches/mpv-skip-silence.patch"
 	fi
 fi
 

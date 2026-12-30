@@ -118,152 +118,122 @@ int av_interrupt_callback(void *opaque) {
     return (flag && flag->load(std::memory_order_relaxed)) ? 1 : 0;
 }
 
-float compute_frame_slice_peak(const AVFrame *frame, int channels, int s_begin, int s_end) {
-    if (!frame || channels <= 0 || s_begin >= s_end) return 0.0f;
-    uint8_t *const *planes = frame->extended_data ? frame->extended_data : frame->data;
-    float peak = 0.0f;
+struct HighPassState {
+    int sample_rate = 0;
+    int channels = 0;
+    double alpha = 0.0;
+    std::vector<double> prev_x;
+    std::vector<double> prev_y;
 
+    void configure(int sr, int ch) {
+        if (sr == sample_rate && ch == channels && !prev_x.empty()) return;
+        sample_rate = sr;
+        channels = ch;
+        // 1st-order high-pass filter at ~100 Hz to suppress DC offset, AC hum, and rumble.
+        constexpr double kCutoffHz = 100.0;
+        constexpr double kTwoPi = 6.28318530717958647692;
+        const double rc = 1.0 / (kTwoPi * kCutoffHz);
+        const double dt = (sr > 0) ? (1.0 / static_cast<double>(sr)) : (1.0 / 48000.0);
+        alpha = rc / (rc + dt);
+        prev_x.assign(static_cast<size_t>(std::max(1, ch)), 0.0);
+        prev_y.assign(static_cast<size_t>(std::max(1, ch)), 0.0);
+    }
+
+    inline double process(int ch, double x) {
+        if (!std::isfinite(x)) x = 0.0;
+        const double y = alpha * (prev_y[ch] + x - prev_x[ch]);
+        prev_x[ch] = x;
+        prev_y[ch] = y;
+        return y;
+    }
+};
+
+inline double read_sample_norm(const AVFrame *frame, uint8_t *const *planes, int channels, int ch, int s) {
     switch (frame->format) {
         case AV_SAMPLE_FMT_FLTP: {
-            for (int ch = 0; ch < channels; ++ch) {
-                const auto *data = reinterpret_cast<const float *>(planes[ch]);
-                if (!data) continue;
-                for (int s = s_begin; s < s_end; ++s) {
-                    float v = std::fabs(data[s]);
-                    if (std::isfinite(v) && v > peak) peak = v;
-                }
-            }
-            break;
+            const auto *data = reinterpret_cast<const float *>(planes[ch]);
+            return data ? static_cast<double>(data[s]) : 0.0;
         }
         case AV_SAMPLE_FMT_FLT: {
             const auto *data = reinterpret_cast<const float *>(planes[0]);
-            if (!data) break;
-            const int start_idx = s_begin * channels;
-            const int end_idx = s_end * channels;
-            for (int i = start_idx; i < end_idx; ++i) {
-                float v = std::fabs(data[i]);
-                if (std::isfinite(v) && v > peak) peak = v;
-            }
-            break;
+            return data ? static_cast<double>(data[s * channels + ch]) : 0.0;
         }
         case AV_SAMPLE_FMT_S16P: {
-            int32_t max_int = 0;
-            for (int ch = 0; ch < channels; ++ch) {
-                const auto *data = reinterpret_cast<const int16_t *>(planes[ch]);
-                if (!data) continue;
-                for (int s = s_begin; s < s_end; ++s) {
-                    int32_t v = std::abs(static_cast<int32_t>(data[s]));
-                    if (v > max_int) max_int = v;
-                }
-            }
-            peak = static_cast<float>(max_int) / 32768.0f;
-            break;
+            const auto *data = reinterpret_cast<const int16_t *>(planes[ch]);
+            return data ? (static_cast<double>(data[s]) / 32768.0) : 0.0;
         }
         case AV_SAMPLE_FMT_S16: {
             const auto *data = reinterpret_cast<const int16_t *>(planes[0]);
-            if (!data) break;
-            int32_t max_int = 0;
-            const int start_idx = s_begin * channels;
-            const int end_idx = s_end * channels;
-            for (int i = start_idx; i < end_idx; ++i) {
-                int32_t v = std::abs(static_cast<int32_t>(data[i]));
-                if (v > max_int) max_int = v;
-            }
-            peak = static_cast<float>(max_int) / 32768.0f;
-            break;
+            return data ? (static_cast<double>(data[s * channels + ch]) / 32768.0) : 0.0;
         }
         case AV_SAMPLE_FMT_S32P: {
-            int64_t max_int = 0;
-            for (int ch = 0; ch < channels; ++ch) {
-                const auto *data = reinterpret_cast<const int32_t *>(planes[ch]);
-                if (!data) continue;
-                for (int s = s_begin; s < s_end; ++s) {
-                    int64_t v = std::llabs(static_cast<int64_t>(data[s]));
-                    if (v > max_int) max_int = v;
-                }
-            }
-            peak = static_cast<float>(static_cast<double>(max_int) / 2147483648.0);
-            break;
+            const auto *data = reinterpret_cast<const int32_t *>(planes[ch]);
+            return data ? (static_cast<double>(data[s]) / 2147483648.0) : 0.0;
         }
         case AV_SAMPLE_FMT_S32: {
             const auto *data = reinterpret_cast<const int32_t *>(planes[0]);
-            if (!data) break;
-            int64_t max_int = 0;
-            const int start_idx = s_begin * channels;
-            const int end_idx = s_end * channels;
-            for (int i = start_idx; i < end_idx; ++i) {
-                int64_t v = std::llabs(static_cast<int64_t>(data[i]));
-                if (v > max_int) max_int = v;
-            }
-            peak = static_cast<float>(static_cast<double>(max_int) / 2147483648.0);
-            break;
+            return data ? (static_cast<double>(data[s * channels + ch]) / 2147483648.0) : 0.0;
         }
         case AV_SAMPLE_FMT_DBLP: {
-            double max_d = 0.0;
-            for (int ch = 0; ch < channels; ++ch) {
-                const auto *data = reinterpret_cast<const double *>(planes[ch]);
-                if (!data) continue;
-                for (int s = s_begin; s < s_end; ++s) {
-                    double v = std::fabs(data[s]);
-                    if (std::isfinite(v) && v > max_d) max_d = v;
-                }
-            }
-            peak = static_cast<float>(max_d);
-            break;
+            const auto *data = reinterpret_cast<const double *>(planes[ch]);
+            return data ? data[s] : 0.0;
         }
         case AV_SAMPLE_FMT_DBL: {
             const auto *data = reinterpret_cast<const double *>(planes[0]);
-            if (!data) break;
-            double max_d = 0.0;
-            const int start_idx = s_begin * channels;
-            const int end_idx = s_end * channels;
-            for (int i = start_idx; i < end_idx; ++i) {
-                double v = std::fabs(data[i]);
-                if (std::isfinite(v) && v > max_d) max_d = v;
-            }
-            peak = static_cast<float>(max_d);
-            break;
+            return data ? data[s * channels + ch] : 0.0;
         }
         case AV_SAMPLE_FMT_U8P: {
-            int max_int = 0;
-            for (int ch = 0; ch < channels; ++ch) {
-                const uint8_t *data = planes[ch];
-                if (!data) continue;
-                for (int s = s_begin; s < s_end; ++s) {
-                    int v = std::abs(static_cast<int>(data[s]) - 128);
-                    if (v > max_int) max_int = v;
-                }
-            }
-            peak = static_cast<float>(max_int) / 128.0f;
-            break;
+            const uint8_t *data = planes[ch];
+            return data ? (static_cast<double>(static_cast<int>(data[s]) - 128) / 128.0) : 0.0;
         }
         case AV_SAMPLE_FMT_U8: {
             const uint8_t *data = planes[0];
-            if (!data) break;
-            int max_int = 0;
-            const int start_idx = s_begin * channels;
-            const int end_idx = s_end * channels;
-            for (int i = start_idx; i < end_idx; ++i) {
-                int v = std::abs(static_cast<int>(data[i]) - 128);
-                if (v > max_int) max_int = v;
-            }
-            peak = static_cast<float>(max_int) / 128.0f;
-            break;
+            return data ? (static_cast<double>(static_cast<int>(data[s * channels + ch]) - 128) / 128.0) : 0.0;
         }
         default:
-            break;
+            return 0.0;
     }
-
-    return peak;
 }
 
-int8_t linear_peak_to_db_i8(float peak) {
-    if (!std::isfinite(peak) || peak <= 1e-6f) {
+// Accumulates max-channel high-passed squared energy for samples [s_begin, s_end).
+// Using max(|hp_ch[s]|) across channels preserves full speech RMS on multi-channel
+// tracks (e.g. 5.1 center-only dialogue) without -7.8 dB channel-averaging attenuation.
+double accumulate_frame_slice_energy(
+    const AVFrame *frame,
+    int sample_rate,
+    int channels,
+    int s_begin,
+    int s_end,
+    HighPassState &hp
+) {
+    if (!frame || channels <= 0 || s_begin >= s_end) return 0.0;
+    uint8_t *const *planes = frame->extended_data ? frame->extended_data : frame->data;
+    if (!planes) return 0.0;
+
+    hp.configure(sample_rate, channels);
+
+    double sum_sq = 0.0;
+    for (int s = s_begin; s < s_end; ++s) {
+        double max_abs = 0.0;
+        for (int ch = 0; ch < channels; ++ch) {
+            const double x = read_sample_norm(frame, planes, channels, ch, s);
+            const double y = std::fabs(hp.process(ch, x));
+            if (std::isfinite(y) && y > max_abs) {
+                max_abs = y;
+            }
+        }
+        sum_sq += max_abs * max_abs;
+    }
+    return sum_sq;
+}
+
+int8_t linear_rms_to_db_i8(double rms) {
+    if (!std::isfinite(rms) || rms <= 1e-6) {
         return static_cast<int8_t>(-127);
     }
-    float db = 20.0f * std::log10(peak);
-    if (db <= -127.0f) return static_cast<int8_t>(-127);
-    if (db >= 0.0f) return static_cast<int8_t>(0);
+    double db = 20.0 * std::log10(rms);
+    if (db <= -127.0) return static_cast<int8_t>(-127);
+    if (db >= 0.0) return static_cast<int8_t>(0);
     int rounded = static_cast<int>(std::lround(db));
     if (rounded < -127) rounded = -127;
     if (rounded > 0) rounded = 0;
@@ -446,8 +416,14 @@ jni_func(jbyteArray, scanAudioEnvelope, jstring jpath, jint audio_stream_index, 
     }
 
     const double tb = av_q2d(stream->time_base);
+    // Normalize timestamps against container start_time to match mpv's rebase-start-time=yes
+    // (e.g. MPEG-TS and trimmed MKV/MP4 files with non-zero start PTS).
+    const double container_start_sec = (fmt_ctx->start_time != AV_NOPTS_VALUE)
+        ? (static_cast<double>(fmt_ctx->start_time) / static_cast<double>(AV_TIME_BASE))
+        : 0.0;
+
     if (start_sec > 0.0 && tb > 0.0) {
-        const double seek_target_sec = std::max(0.0, start_sec - 0.5);
+        const double seek_target_sec = std::max(0.0, start_sec - 0.5) + container_start_sec;
         const int64_t seek_ts = static_cast<int64_t>(seek_target_sec / tb);
         if (av_seek_frame(fmt_ctx, selected_stream, seek_ts, AVSEEK_FLAG_BACKWARD) >= 0) {
             avcodec_flush_buffers(codec_ctx);
@@ -464,11 +440,14 @@ jni_func(jbyteArray, scanAudioEnvelope, jstring jpath, jint audio_stream_index, 
         return nullptr;
     }
 
-    std::vector<float> bin_peaks;
+    std::vector<double> bin_sum_sq;
+    std::vector<uint64_t> bin_counts;
     if (expected_bins > 0) {
-        bin_peaks.reserve(expected_bins);
+        bin_sum_sq.reserve(expected_bins);
+        bin_counts.reserve(expected_bins);
     }
 
+    HighPassState hp_state;
     bool reached_eof = false;
     bool reached_limit = false;
     bool has_last_frame_end = false;
@@ -484,7 +463,7 @@ jni_func(jbyteArray, scanAudioEnvelope, jstring jpath, jint audio_stream_index, 
 
         double frame_start_sec = 0.0;
         if (f->best_effort_timestamp != AV_NOPTS_VALUE && tb > 0.0) {
-            frame_start_sec = static_cast<double>(f->best_effort_timestamp) * tb;
+            frame_start_sec = static_cast<double>(f->best_effort_timestamp) * tb - container_start_sec;
         } else if (has_last_frame_end) {
             frame_start_sec = last_frame_end_sec;
         }
@@ -494,7 +473,13 @@ jni_func(jbyteArray, scanAudioEnvelope, jstring jpath, jint audio_stream_index, 
         last_frame_end_sec = frame_end_sec;
         has_last_frame_end = true;
 
-        if (frame_end_sec <= start_sec) return;
+        if (frame_end_sec <= start_sec) {
+            // Warm up high-pass filter state on pre-roll frames right before start_sec.
+            if (frame_end_sec >= start_sec - 0.1) {
+                (void)accumulate_frame_slice_energy(f, sample_rate, channels, 0, f->nb_samples, hp_state);
+            }
+            return;
+        }
         if (has_limit && frame_start_sec >= end_sec) {
             reached_limit = true;
             return;
@@ -504,6 +489,9 @@ jni_func(jbyteArray, scanAudioEnvelope, jstring jpath, jint audio_stream_index, 
         if (frame_start_sec < start_sec) {
             s_begin = static_cast<int>(std::floor((start_sec - frame_start_sec) * sample_rate));
             if (s_begin < 0) s_begin = 0;
+            if (s_begin > 0 && s_begin <= f->nb_samples) {
+                (void)accumulate_frame_slice_energy(f, sample_rate, channels, 0, s_begin, hp_state);
+            }
         }
         int s_end = f->nb_samples;
         if (has_limit && frame_end_sec > end_sec) {
@@ -535,14 +523,16 @@ jni_func(jbyteArray, scanAudioEnvelope, jstring jpath, jint audio_stream_index, 
             if (bin_s_end <= s) bin_s_end = s + 1;
             if (bin_s_end > s_end) bin_s_end = s_end;
 
-            if (bin_idx >= bin_peaks.size()) {
-                bin_peaks.resize(bin_idx + 1, 0.0f);
+            if (bin_idx >= bin_sum_sq.size()) {
+                bin_sum_sq.resize(bin_idx + 1, 0.0);
+                bin_counts.resize(bin_idx + 1, 0);
             }
 
-            const float peak = compute_frame_slice_peak(f, channels, s, bin_s_end);
-            if (peak > bin_peaks[bin_idx]) {
-                bin_peaks[bin_idx] = peak;
-            }
+            const double slice_sq = accumulate_frame_slice_energy(
+                f, sample_rate, channels, s, bin_s_end, hp_state
+            );
+            bin_sum_sq[bin_idx] += slice_sq;
+            bin_counts[bin_idx] += static_cast<uint64_t>(bin_s_end - s);
             s = bin_s_end;
         }
 
@@ -609,19 +599,23 @@ jni_func(jbyteArray, scanAudioEnvelope, jstring jpath, jint audio_stream_index, 
         return make_cancelled_result(env);
     }
 
-    if (reached_limit && !reached_eof && expected_bins > 0 && bin_peaks.size() < expected_bins) {
-        bin_peaks.resize(expected_bins, 0.0f);
+    if (reached_limit && !reached_eof && expected_bins > 0 && bin_sum_sq.size() < expected_bins) {
+        bin_sum_sq.resize(expected_bins, 0.0);
+        bin_counts.resize(expected_bins, 0);
     }
 
-    const size_t total_size = 1 + bin_peaks.size();
+    const size_t total_size = 1 + bin_sum_sq.size();
     std::vector<jbyte> out_buf(total_size);
     uint8_t flags = 0;
     if (reached_eof && !reached_limit) {
         flags |= FLAG_EOF;
     }
     out_buf[0] = static_cast<jbyte>(flags);
-    for (size_t i = 0; i < bin_peaks.size(); ++i) {
-        out_buf[1 + i] = static_cast<jbyte>(linear_peak_to_db_i8(bin_peaks[i]));
+    for (size_t i = 0; i < bin_sum_sq.size(); ++i) {
+        const double rms = (bin_counts[i] > 0)
+            ? std::sqrt(bin_sum_sq[i] / static_cast<double>(bin_counts[i]))
+            : 0.0;
+        out_buf[1 + i] = static_cast<jbyte>(linear_rms_to_db_i8(rms));
     }
 
     jbyteArray result = env->NewByteArray(static_cast<jsize>(total_size));
@@ -753,6 +747,9 @@ jni_func(jbyteArray, scanSubtitleCues, jstring jpath, jint subtitle_stream_index
     }
 
     const double tb = av_q2d(stream->time_base);
+    const double container_start_sec = (fmt_ctx->start_time != AV_NOPTS_VALUE)
+        ? (static_cast<double>(fmt_ctx->start_time) / static_cast<double>(AV_TIME_BASE))
+        : 0.0;
     const bool native_ass = is_native_ass_codec(codec_id);
 
     // Wire format: [flags:1][isNativeAss:1] followed by repeated records:
@@ -805,6 +802,7 @@ jni_func(jbyteArray, scanSubtitleCues, jstring jpath, jint subtitle_stream_index
             double sub_pts_sec = (sub.pts != AV_NOPTS_VALUE)
                 ? (static_cast<double>(sub.pts) / static_cast<double>(AV_TIME_BASE))
                 : pkt_start_sec;
+            sub_pts_sec -= container_start_sec;
             double start_sec = sub_pts_sec + (static_cast<double>(sub.start_display_time) / 1000.0);
             double end_sec = 0.0;
             if (sub.end_display_time != UINT32_MAX && sub.end_display_time > sub.start_display_time) {
